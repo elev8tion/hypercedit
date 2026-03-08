@@ -108,10 +108,12 @@ When working on templates, use the `/remotion-best-practices` skill for domain-s
 ## Environment Variables
 
 Required in `.dev.vars` for local development:
-- `ANTHROPIC_API_KEY` - Anthropic API (used by Cloudflare Worker; also picked up by ai-utils)
-- `GIPHY_API_KEY` - GIF search
+- At least one AI provider key (see priority below)
 
 The FFmpeg server uses `@local/ai-utils` (`~/ai-utils`) for AI calls. Provider auto-detected from env vars: `CLAUDE_SESSION_KEY` > `ANTHROPIC_API_KEY` > `OPENAI_API_KEY` > `GEMINI_API_KEY` > `DEEPSEEK_API_KEY`. Set `AI_PROVIDER` to force one.
+
+Optional:
+- `GIPHY_API_KEY` - GIF search (free at developers.giphy.com). GIF features disabled without it.
 
 ## AI Agents
 

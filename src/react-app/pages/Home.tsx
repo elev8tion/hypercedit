@@ -29,7 +29,7 @@ export default function Home() {
   const [showChapters, setShowChapters] = useState(false);
   const [copied, setCopied] = useState(false);
   const [previewAssetId, setPreviewAssetId] = useState<string | null>(null);
-  const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16'>('16:9');
+  const [aspectRatio, setAspectRatio] = useState('16:9');
   const [autoSnap, setAutoSnap] = useState(true); // Ripple delete mode - shift clips when deleting
   const [activeAgent, setActiveAgent] = useState<'director'>('director');
   const [showGifSearch, setShowGifSearch] = useState(false);
@@ -517,18 +517,22 @@ export default function Home() {
     console.log('Add text overlay at', currentTime);
   }, [currentTime]);
 
-  // Handle toggling aspect ratio
-  const handleToggleAspectRatio = useCallback(() => {
-    setAspectRatio(prev => {
-      const newRatio = prev === '16:9' ? '9:16' : '16:9';
-      // Update project settings with new dimensions
-      if (newRatio === '9:16') {
-        setSettings(s => ({ ...s, width: 1080, height: 1920 }));
-      } else {
-        setSettings(s => ({ ...s, width: 1920, height: 1080 }));
-      }
-      return newRatio;
-    });
+  // Handle changing aspect ratio / canvas size
+  const ASPECT_PRESETS: Record<string, { width: number; height: number }> = {
+    '16:9':   { width: 1920, height: 1080 },
+    '9:16':   { width: 1080, height: 1920 },
+    '1:1':    { width: 1080, height: 1080 },
+    '4:5':    { width: 1080, height: 1350 },
+    '4:3':    { width: 1440, height: 1080 },
+    '21:9':   { width: 2560, height: 1080 },
+    '2.39:1': { width: 2560, height: 1072 },
+  };
+
+  const handleChangeAspectRatio = useCallback((preset: string) => {
+    const dims = ASPECT_PRESETS[preset] || { width: 1920, height: 1080 };
+    setAspectRatio(preset);
+    setSettings(s => ({ ...s, width: dims.width, height: dims.height }));
+    console.log(`Canvas: ${preset} (${dims.width}x${dims.height})`);
   }, [setSettings]);
 
   // Handle selecting clip
@@ -1917,7 +1921,7 @@ export default function Home() {
               onDeleteClip={handleDeleteClip}
               onCutAtPlayhead={handleCutAtPlayhead}
               onAddText={handleAddText}
-              onToggleAspectRatio={handleToggleAspectRatio}
+              onChangeAspectRatio={handleChangeAspectRatio}
               autoSnap={autoSnap}
               onToggleAutoSnap={() => setAutoSnap(prev => !prev)}
               onDropAsset={handleDropAsset}

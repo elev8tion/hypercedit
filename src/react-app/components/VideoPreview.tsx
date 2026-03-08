@@ -30,7 +30,7 @@ interface ClipLayer {
 interface VideoPreviewProps {
   layers?: ClipLayer[];
   isPlaying?: boolean;
-  aspectRatio?: '16:9' | '9:16';
+  aspectRatio?: string;
   onLayerMove?: (layerId: string, x: number, y: number) => void;
   onLayerSelect?: (layerId: string) => void;
   selectedLayerId?: string | null;

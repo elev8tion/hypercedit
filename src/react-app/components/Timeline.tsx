@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback, useMemo, useEffect } from 'react';
-import { ZoomIn, ZoomOut, Play, Pause, SkipBack, Scissors, Trash2, Type, RectangleHorizontal, RectangleVertical, Link, Unlink } from 'lucide-react';
+import { ZoomIn, ZoomOut, Play, Pause, SkipBack, Scissors, Trash2, Type, Link, Unlink } from 'lucide-react';
 import TimelineClip from './TimelineClip';
 import type { Track, TimelineClip as TimelineClipType, Asset, CaptionData } from '@/react-app/hooks/useProject';
 
@@ -11,7 +11,7 @@ interface TimelineProps {
   currentTime: number;
   duration: number;
   isPlaying: boolean;
-  aspectRatio: '16:9' | '9:16';
+  aspectRatio: string;
   onSelectClip: (id: string | null) => void;
   onTimeChange: (time: number) => void;
   onPlayPause: () => void;
@@ -21,7 +21,7 @@ interface TimelineProps {
   onDeleteClip: (clipId: string) => void;
   onCutAtPlayhead: () => void;
   onAddText: () => void;
-  onToggleAspectRatio: () => void;
+  onChangeAspectRatio: (preset: string) => void;
   autoSnap?: boolean;
   onToggleAutoSnap?: () => void;
   onDropAsset: (asset: Asset, trackId: string, time: number) => void;
@@ -59,7 +59,7 @@ export default function Timeline({
   onDeleteClip,
   onCutAtPlayhead,
   onAddText,
-  onToggleAspectRatio,
+  onChangeAspectRatio,
   autoSnap = true,
   onToggleAutoSnap,
   onDropAsset,
@@ -276,17 +276,28 @@ export default function Timeline({
             >
               <Type className="w-3.5 h-3.5" />
             </button>
-            <button
-              onClick={onToggleAspectRatio}
-              className="p-1.5 bg-zinc-700 hover:bg-zinc-600 rounded transition-colors"
-              title={`Currently ${aspectRatio === '16:9' ? '16:9 (horizontal)' : '9:16 (vertical)'} - click to switch`}
+            <select
+              value={aspectRatio}
+              onChange={(e) => onChangeAspectRatio(e.target.value)}
+              className="h-7 px-1.5 bg-zinc-700 hover:bg-zinc-600 rounded text-[10px] text-zinc-300 border-none outline-none cursor-pointer transition-colors"
+              title="Canvas size preset"
             >
-              {aspectRatio === '16:9' ? (
-                <RectangleHorizontal className="w-3.5 h-3.5" />
-              ) : (
-                <RectangleVertical className="w-3.5 h-3.5" />
-              )}
-            </button>
+              <optgroup label="Landscape">
+                <option value="16:9">16:9 YouTube</option>
+                <option value="4:3">4:3 Standard</option>
+              </optgroup>
+              <optgroup label="Portrait">
+                <option value="9:16">9:16 TikTok / Reels</option>
+                <option value="4:5">4:5 Instagram Post</option>
+              </optgroup>
+              <optgroup label="Square">
+                <option value="1:1">1:1 Square</option>
+              </optgroup>
+              <optgroup label="Cinematic">
+                <option value="21:9">21:9 Ultra-wide</option>
+                <option value="2.39:1">2.39:1 Anamorphic</option>
+              </optgroup>
+            </select>
             <div className="w-px h-4 bg-zinc-600" />
             <button
               onClick={onToggleAutoSnap}

@@ -1,5 +1,5 @@
-import { useRef, useCallback } from 'react';
-import { Film, Image, Music, Upload, Trash2, Plus, Sparkles, ImageIcon } from 'lucide-react';
+import { useRef, useCallback, useState, useMemo } from 'react';
+import { Film, Image, Music, Upload, Trash2, Plus, Sparkles, ImageIcon, Layers, Video, Mic, FolderOpen } from 'lucide-react';
 import type { Asset } from '@/react-app/hooks/useProject';
 
 interface AssetLibraryProps {
@@ -14,6 +14,16 @@ interface AssetLibraryProps {
   onRefresh?: () => void;
   onImportMediaassets?: () => void;
 }
+
+type CategoryFilter = 'all' | 'video' | 'image' | 'audio' | 'ai';
+
+const CATEGORIES: { id: CategoryFilter; label: string; icon: typeof Film }[] = [
+  { id: 'all', label: 'All', icon: Layers },
+  { id: 'video', label: 'Video', icon: Video },
+  { id: 'image', label: 'Image', icon: Image },
+  { id: 'audio', label: 'Audio', icon: Mic },
+  { id: 'ai', label: 'AI', icon: Sparkles },
+];
 
 const getAssetIcon = (type: Asset['type']) => {
   switch (type) {
@@ -60,6 +70,8 @@ export default function AssetLibrary({
 }: AssetLibraryProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dirInputRef = useRef<HTMLInputElement>(null);
+  const [activeFilter, setActiveFilter] = useState<CategoryFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
 
   const handleFileSelect = useCallback(() => {
     fileInputRef.current?.click();
@@ -69,7 +81,6 @@ export default function AssetLibrary({
     const files = e.target.files;
     if (files && files.length > 0) {
       onUpload(files);
-      // Reset input
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
@@ -93,7 +104,6 @@ export default function AssetLibrary({
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
-
     const files = e.dataTransfer.files;
     if (files && files.length > 0) {
       onUpload(files);
@@ -104,6 +114,35 @@ export default function AssetLibrary({
     e.preventDefault();
     e.stopPropagation();
   }, []);
+
+  // Filter and search assets
+  const filteredAssets = useMemo(() => {
+    let result = assets;
+
+    // Category filter
+    if (activeFilter === 'ai') {
+      result = result.filter(a => a.aiGenerated);
+    } else if (activeFilter !== 'all') {
+      result = result.filter(a => a.type === activeFilter);
+    }
+
+    // Search filter
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase();
+      result = result.filter(a => a.filename.toLowerCase().includes(q));
+    }
+
+    return result;
+  }, [assets, activeFilter, searchQuery]);
+
+  // Count per category
+  const counts = useMemo(() => ({
+    all: assets.length,
+    video: assets.filter(a => a.type === 'video').length,
+    image: assets.filter(a => a.type === 'image').length,
+    audio: assets.filter(a => a.type === 'audio').length,
+    ai: assets.filter(a => a.aiGenerated).length,
+  }), [assets]);
 
   return (
     <div className="flex flex-col h-full bg-zinc-900/50 border-r border-zinc-800/50">
@@ -124,10 +163,10 @@ export default function AssetLibrary({
             <button
               onClick={onImportMediaassets}
               disabled={uploading}
-              className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded text-[11px] transition-colors"
-              title="Import everything from local 'mediaassets/'"
+              className="p-1.5 bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded text-xs transition-colors"
+              title="Import from local mediaassets/"
             >
-              Mediaassets
+              <FolderOpen className="w-3.5 h-3.5" />
             </button>
           )}
           <button
@@ -149,7 +188,52 @@ export default function AssetLibrary({
         </div>
       </div>
 
-      {/* Hidden file input */}
+      {/* Category tabs */}
+      {assets.length > 0 && (
+        <div className="flex items-center gap-0.5 px-2 py-1.5 border-b border-zinc-800/50 overflow-x-auto">
+          {CATEGORIES.map(cat => {
+            const Icon = cat.icon;
+            const count = counts[cat.id];
+            const isActive = activeFilter === cat.id;
+            return (
+              <button
+                key={cat.id}
+                onClick={() => setActiveFilter(cat.id)}
+                className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium whitespace-nowrap transition-colors ${
+                  isActive
+                    ? 'bg-orange-500/20 text-orange-400'
+                    : 'text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800'
+                }`}
+              >
+                <Icon className="w-3 h-3" />
+                {cat.label}
+                {count > 0 && (
+                  <span className={`ml-0.5 px-1 py-0 rounded-full text-[9px] ${
+                    isActive ? 'bg-orange-500/30' : 'bg-zinc-800'
+                  }`}>
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Search */}
+      {assets.length > 5 && (
+        <div className="px-2 py-1.5 border-b border-zinc-800/50">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search assets..."
+            className="w-full px-2 py-1 bg-zinc-800 border border-zinc-700 rounded text-[11px] text-zinc-300 placeholder-zinc-600 outline-none focus:border-orange-500/50"
+          />
+        </div>
+      )}
+
+      {/* Hidden file inputs */}
       <input
         ref={fileInputRef}
         type="file"
@@ -158,8 +242,6 @@ export default function AssetLibrary({
         onChange={handleFileChange}
         className="hidden"
       />
-
-      {/* Hidden directory input (bulk import) */}
       <input
         ref={dirInputRef}
         type="file"
@@ -196,9 +278,21 @@ export default function AssetLibrary({
               </button>
             )}
           </div>
+        ) : filteredAssets.length === 0 ? (
+          <div className="flex flex-col items-center justify-center h-32 text-zinc-500">
+            <span className="text-xs">No matching assets</span>
+            {searchQuery && (
+              <button
+                onClick={() => setSearchQuery('')}
+                className="text-[10px] text-orange-400 hover:underline mt-1"
+              >
+                Clear search
+              </button>
+            )}
+          </div>
         ) : (
           <div className="grid grid-cols-2 gap-2">
-            {assets.map(asset => (
+            {filteredAssets.map(asset => (
               <AssetCard
                 key={asset.id}
                 asset={asset}
@@ -250,7 +344,6 @@ function AssetCard({ asset, isSelected, onSelect, onDelete, onDragStart }: Asset
   }, [asset, onDragStart]);
 
   const handleClick = useCallback((e: React.MouseEvent) => {
-    // Don't select if clicking on buttons
     if ((e.target as HTMLElement).closest('button')) return;
     onSelect?.();
   }, [onSelect]);
@@ -308,7 +401,6 @@ function AssetCard({ asset, isSelected, onSelect, onDelete, onDragStart }: Asset
 
       {/* Action buttons */}
       <div className="absolute top-1 right-1 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-        {/* Delete button */}
         <button
           onClick={(e) => {
             e.stopPropagation();
