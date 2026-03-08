@@ -25,6 +25,7 @@ const ANIMATION_OPTIONS = [
   { value: 'fade', label: 'Fade In' },
   { value: 'pop', label: 'Pop' },
   { value: 'bounce', label: 'Bounce' },
+  { value: 'typewriter', label: 'Typewriter' },
 ];
 
 const POSITION_OPTIONS = [

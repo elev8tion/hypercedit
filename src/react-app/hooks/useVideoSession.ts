@@ -57,7 +57,9 @@ export function useVideoSession() {
       if (session?.sessionId) {
         try {
           await fetch(`${LOCAL_FFMPEG_URL}/session/${session.sessionId}`, { method: 'DELETE' });
-        } catch {}
+        } catch (e) {
+          console.error('Failed to delete session:', e);
+        }
       }
 
       uploadAbortRef.current = new AbortController();
@@ -291,7 +293,9 @@ export function useVideoSession() {
     if (session?.sessionId) {
       try {
         await fetch(`${LOCAL_FFMPEG_URL}/session/${session.sessionId}`, { method: 'DELETE' });
-      } catch {}
+      } catch (e) {
+        console.error('Failed to delete session:', e);
+      }
     }
     setSession(null);
   }, [session]);

@@ -55,6 +55,17 @@ export default function GifSearchPanel({ sessionId, onClose, onGifAdded }: GifSe
     }
   }, [sessionId]);
 
+  const searchByTerm = useCallback((term: string) => {
+    setSearchQuery(term);
+    setLoading(true);
+    setError(null);
+    fetch(`${LOCAL_FFMPEG_URL}/session/${sessionId}/giphy/search?q=${encodeURIComponent(term)}&limit=24`)
+      .then(r => r.json())
+      .then(data => setGifs(data.gifs || []))
+      .catch(err => setError(err.message))
+      .finally(() => setLoading(false));
+  }, [sessionId]);
+
   const handleSearch = useCallback(async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!searchQuery.trim()) {
@@ -160,14 +171,7 @@ export default function GifSearchPanel({ sessionId, onClose, onGifAdded }: GifSe
             {suggestions.map((suggestion) => (
               <button
                 key={suggestion}
-                onClick={() => {
-                  setSearchQuery(suggestion);
-                  // Trigger search
-                  setTimeout(() => {
-                    const form = document.querySelector('form');
-                    form?.dispatchEvent(new Event('submit', { bubbles: true }));
-                  }, 0);
-                }}
+                onClick={() => searchByTerm(suggestion)}
                 className="px-2.5 py-1 text-xs bg-zinc-800 hover:bg-zinc-700 text-zinc-400 hover:text-white rounded-full transition-colors"
               >
                 {suggestion}

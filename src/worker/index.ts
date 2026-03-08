@@ -1,9 +1,9 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { GoogleGenAI } from "@google/genai";
+import Anthropic from "@anthropic-ai/sdk";
 
 interface Env {
-  GEMINI_API_KEY: string;
+  ANTHROPIC_API_KEY: string;
   R2_BUCKET: R2Bucket;
   DB: D1Database;
   MOCHA_USERS_SERVICE_API_URL: string;
@@ -17,32 +17,7 @@ const app = new Hono<{ Bindings: Env }>();
 
 app.use("/*", cors());
 
-// Start an AI edit job - returns immediately with a job ID
-app.post("/api/ai-edit/start", async (c) => {
-  try {
-    const body = await c.req.json();
-    const prompt = body.prompt;
-
-    if (!prompt) {
-      return c.json({ error: "Prompt is required" }, 400);
-    }
-
-    const jobId = crypto.randomUUID();
-    pendingRequests.set(jobId, { status: "processing" });
-
-    // Process in background using waitUntil
-    c.executionCtx.waitUntil(
-      (async () => {
-        try {
-          const ai = new GoogleGenAI({
-            apiKey: c.env.GEMINI_API_KEY,
-          });
-
-          const response = await ai.models.generateContent({
-            model: "gemini-2.5-flash",
-            contents: prompt,
-            config: {
-              systemInstruction: `You are a video editing AI assistant that helps users edit their videos using FFmpeg commands.
+const SYSTEM_PROMPT = `You are a video editing AI assistant that helps users edit their videos using FFmpeg commands.
 
 When the user describes what they want to do with their video, you should:
 1. Understand the editing request
@@ -74,22 +49,45 @@ Common video editing tasks:
 - Remove first 10 seconds: ffmpeg -y -i input.mp4 -ss 10 -c copy output.mp4
 - Convert to MP4 (re-encode): ffmpeg -y -i input.mp4 -c:v libx264 -c:a aac output.mp4
 
-Always use -y flag to overwrite output. Provide safe, valid FFmpeg commands.`,
-              responseMimeType: "application/json",
-            },
-          });
+Always use -y flag to overwrite output. Provide safe, valid FFmpeg commands. Return ONLY the JSON object, no markdown.`;
 
-          const responseText = response.text || "{}";
-          let result;
-          try {
-            result = JSON.parse(responseText);
-          } catch {
-            const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-            result = jsonMatch
-              ? JSON.parse(jsonMatch[0])
-              : { command: "", explanation: "Failed to parse response" };
-          }
+async function generateEditCommand(prompt: string, apiKey: string): Promise<{ command: string; explanation: string }> {
+  const anthropic = new Anthropic({ apiKey });
+  const response = await anthropic.messages.create({
+    model: "claude-sonnet-4-6",
+    max_tokens: 1024,
+    system: SYSTEM_PROMPT,
+    messages: [{ role: "user", content: prompt }],
+  });
 
+  const responseText = response.content[0].type === "text" ? response.content[0].text : "{}";
+  try {
+    return JSON.parse(responseText);
+  } catch {
+    const jsonMatch = responseText.match(/\{[\s\S]*\}/);
+    return jsonMatch
+      ? JSON.parse(jsonMatch[0])
+      : { command: "", explanation: "Failed to parse response" };
+  }
+}
+
+// Start an AI edit job - returns immediately with a job ID
+app.post("/api/ai-edit/start", async (c) => {
+  try {
+    const body = await c.req.json();
+    const prompt = body.prompt;
+
+    if (!prompt) {
+      return c.json({ error: "Prompt is required" }, 400);
+    }
+
+    const jobId = crypto.randomUUID();
+    pendingRequests.set(jobId, { status: "processing" });
+
+    c.executionCtx.waitUntil(
+      (async () => {
+        try {
+          const result = await generateEditCommand(prompt, c.env.ANTHROPIC_API_KEY);
           pendingRequests.set(jobId, { status: "complete", result });
         } catch (error) {
           console.error("AI edit error:", error);
@@ -118,12 +116,12 @@ app.get("/api/ai-edit/status/:jobId", async (c) => {
   }
 
   if (job.status === "complete") {
-    pendingRequests.delete(jobId); // Clean up
+    pendingRequests.delete(jobId);
     return c.json({ status: "complete", success: true, ...job.result });
   }
 
   if (job.status === "error") {
-    pendingRequests.delete(jobId); // Clean up
+    pendingRequests.delete(jobId);
     return c.json({ status: "error", error: job.error });
   }
 
@@ -140,49 +138,7 @@ app.post("/api/ai-edit", async (c) => {
       return c.json({ error: "Prompt is required" }, 400);
     }
 
-    const ai = new GoogleGenAI({
-      apiKey: c.env.GEMINI_API_KEY,
-    });
-
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: {
-        systemInstruction: `You are a video editing AI assistant that helps users edit their videos using FFmpeg commands.
-
-When the user describes what they want to do with their video, you should:
-1. Understand the editing request
-2. Generate the appropriate FFmpeg command to accomplish it
-3. Explain what the command will do in simple terms
-
-IMPORTANT: Always use "input.mp4" as the input filename and "output.mp4" as the output filename in your commands.
-
-Return your response as valid JSON with exactly this structure:
-{"command": "the FFmpeg command", "explanation": "simple explanation"}
-
-Common video editing tasks:
-- Remove dead air/silence: ffmpeg -y -i input.mp4 -af "silenceremove=start_periods=1:start_duration=0.5:start_threshold=-40dB:stop_periods=-1:stop_duration=0.5:stop_threshold=-40dB,asetpts=N/SR/TB" -vf "setpts=N/FRAME_RATE/TB" -shortest output.mp4
-- Trim/cut: ffmpeg -y -i input.mp4 -ss 00:00:10 -to 00:00:30 -c copy output.mp4
-- Speed up 2x: ffmpeg -y -i input.mp4 -filter:v "setpts=0.5*PTS" -filter:a "atempo=2.0" output.mp4
-- Remove background noise: ffmpeg -y -i input.mp4 -af "highpass=f=200,lowpass=f=3000,afftdn=nf=-25" -c:v copy output.mp4
-- Resize: ffmpeg -y -i input.mp4 -vf "scale=1280:720" output.mp4
-
-Always use -y flag to overwrite output. Provide safe, valid FFmpeg commands.`,
-        responseMimeType: "application/json",
-      },
-    });
-
-    const responseText = response.text || "{}";
-    let result;
-    try {
-      result = JSON.parse(responseText);
-    } catch {
-      const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-      result = jsonMatch
-        ? JSON.parse(jsonMatch[0])
-        : { command: "", explanation: "Failed to parse response" };
-    }
-
+    const result = await generateEditCommand(prompt, c.env.ANTHROPIC_API_KEY);
     return c.json({ success: true, ...result });
   } catch (error) {
     console.error("AI edit error:", error);

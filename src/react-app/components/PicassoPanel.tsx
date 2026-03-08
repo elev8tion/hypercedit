@@ -39,7 +39,7 @@ export default function PicassoPanel({
   const [prompt, setPrompt] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [aspectRatio] = useState('16:9');
+
   const [showQuickActions, setShowQuickActions] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -178,7 +178,7 @@ export default function PicassoPanel({
 
     // Determine aspect ratio from keywords
     const lower = userMessage.toLowerCase();
-    let detectedRatio = aspectRatio;
+    let detectedRatio = '16:9';
     if (lower.includes('square') || lower.includes('1:1')) {
       detectedRatio = '1:1';
     } else if (lower.includes('vertical') || lower.includes('portrait') || lower.includes('tall') || lower.includes('9:16')) {

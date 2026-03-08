@@ -11,6 +11,8 @@ interface AssetLibraryProps {
   selectedAssetId?: string | null;
   uploading?: boolean;
   onOpenGifSearch?: () => void;
+  onRefresh?: () => void;
+  onImportMediaassets?: () => void;
 }
 
 const getAssetIcon = (type: Asset['type']) => {
@@ -53,8 +55,11 @@ export default function AssetLibrary({
   selectedAssetId,
   uploading = false,
   onOpenGifSearch,
+  onRefresh,
+  onImportMediaassets,
 }: AssetLibraryProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dirInputRef = useRef<HTMLInputElement>(null);
 
   const handleFileSelect = useCallback(() => {
     fileInputRef.current?.click();
@@ -67,6 +72,20 @@ export default function AssetLibrary({
       // Reset input
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
+      }
+    }
+  }, [onUpload]);
+
+  const handleDirSelect = useCallback(() => {
+    dirInputRef.current?.click();
+  }, []);
+
+  const handleDirChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (files && files.length > 0) {
+      onUpload(files);
+      if (dirInputRef.current) {
+        dirInputRef.current.value = '';
       }
     }
   }, [onUpload]);
@@ -101,6 +120,24 @@ export default function AssetLibrary({
               <ImageIcon className="w-3.5 h-3.5" />
             </button>
           )}
+          {onImportMediaassets && (
+            <button
+              onClick={onImportMediaassets}
+              disabled={uploading}
+              className="px-2 py-1 bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded text-[11px] transition-colors"
+              title="Import everything from local 'mediaassets/'"
+            >
+              Mediaassets
+            </button>
+          )}
+          <button
+            onClick={handleDirSelect}
+            disabled={uploading}
+            className="p-1.5 bg-zinc-700 hover:bg-zinc-600 disabled:opacity-50 disabled:cursor-not-allowed rounded text-xs transition-colors"
+            title="Import folder"
+          >
+            Folder
+          </button>
           <button
             onClick={handleFileSelect}
             disabled={uploading}
@@ -122,6 +159,17 @@ export default function AssetLibrary({
         className="hidden"
       />
 
+      {/* Hidden directory input (bulk import) */}
+      <input
+        ref={dirInputRef}
+        type="file"
+        multiple
+        accept="video/*,image/*,audio/*"
+        onChange={handleDirChange}
+        className="hidden"
+        {...({ webkitdirectory: '', directory: '' } as any)}
+      />
+
       {/* Asset grid */}
       <div
         className="flex-1 overflow-auto p-2"
@@ -129,14 +177,24 @@ export default function AssetLibrary({
         onDragOver={handleDragOver}
       >
         {assets.length === 0 ? (
-          <div
-            onClick={handleFileSelect}
-            className="flex flex-col items-center justify-center h-full p-4 border-2 border-dashed border-zinc-700 rounded-lg cursor-pointer hover:border-orange-500/50 hover:bg-orange-500/5 transition-colors"
-          >
-            <Upload className="w-8 h-8 text-zinc-500 mb-2" />
-            <span className="text-xs text-zinc-500 text-center">
-              Drop files here or click to upload
-            </span>
+          <div className="flex flex-col items-center justify-center h-full p-4 gap-2">
+            <div
+              onClick={handleFileSelect}
+              className="flex flex-col items-center justify-center w-full flex-1 border-2 border-dashed border-zinc-700 rounded-lg cursor-pointer hover:border-orange-500/50 hover:bg-orange-500/5 transition-colors p-4"
+            >
+              <Upload className="w-8 h-8 text-zinc-500 mb-2" />
+              <span className="text-xs text-zinc-500 text-center">
+                Drop files here or click to upload
+              </span>
+            </div>
+            {onRefresh && (
+              <button
+                onClick={onRefresh}
+                className="text-xs text-zinc-500 hover:text-zinc-300 transition-colors underline"
+              >
+                Refresh assets from server
+              </button>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-2">

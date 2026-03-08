@@ -3,3 +3,7 @@ node_modules/
 .wrangler/
 .dev.vars
 worker-configuration.d.ts
+.venv/
+mediaassets/
+.ffmpeg-server.pid
+.DS_Store

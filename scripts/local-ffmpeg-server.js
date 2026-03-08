@@ -1,12 +1,11 @@
 import http from 'http';
 import { spawn, execSync } from 'child_process';
 import { createWriteStream, createReadStream, unlinkSync, mkdirSync, existsSync, writeFileSync, readFileSync, readdirSync, statSync } from 'fs';
-import { join } from 'path';
+import { join, basename } from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import formidable from 'formidable';
-import { GoogleGenAI } from '@google/genai';
-import { fal } from '@fal-ai/client';
+import { chat } from '@local/ai-utils';
 
 // Load environment variables from .dev.vars
 function loadEnvVars() {
@@ -27,12 +26,6 @@ function loadEnvVars() {
 }
 loadEnvVars();
 
-// Configure fal.ai client - SDK expects FAL_KEY env var or credentials config
-// Map FAL_API_KEY to FAL_KEY for backward compatibility
-if (process.env.FAL_API_KEY && !process.env.FAL_KEY) {
-  process.env.FAL_KEY = process.env.FAL_API_KEY;
-}
-
 const PORT = 3333;
 const TEMP_DIR = join(tmpdir(), 'hyperedit-ffmpeg');
 const SESSIONS_DIR = join(TEMP_DIR, 'sessions');
@@ -46,6 +39,74 @@ if (!existsSync(TEMP_DIR)) {
 }
 if (!existsSync(SESSIONS_DIR)) {
   mkdirSync(SESSIONS_DIR, { recursive: true });
+}
+
+// ─── AI chat helper (via @local/ai-utils) ───────────────────────────────────
+
+async function callClaude({ system, prompt, maxTokens = 8192, jsonMode = false }) {
+  // Combine system + user prompt for ai-utils' simple chat() interface
+  const fullPrompt = system ? `${system}\n\n${prompt}` : prompt;
+  const text = await chat(fullPrompt, maxTokens);
+  if (!jsonMode) return text;
+  try {
+    return JSON.parse(text);
+  } catch {
+    const m = text.match(/```(?:json)?\s*([\s\S]*?)```/) || text.match(/(\{[\s\S]*\})/);
+    if (m) return JSON.parse(m[1].trim());
+    throw new Error('AI returned non-JSON: ' + text.substring(0, 300));
+  }
+}
+
+// ─── Local Whisper transcription via scripts/whisper-transcribe.py ────────────
+
+const WHISPER_SCRIPT = join(import.meta.dirname, 'whisper-transcribe.py');
+const WHISPER_VENV_PYTHON = join(import.meta.dirname, '..', '.venv', 'bin', 'python3');
+
+function getWhisperPython() {
+  // Prefer project venv, fall back to system python3
+  if (existsSync(WHISPER_VENV_PYTHON)) return WHISPER_VENV_PYTHON;
+  return 'python3';
+}
+
+async function runWhisperTranscriber(audioPath, jobId) {
+  console.log(`[${jobId}] Running local Whisper transcription...`);
+
+  const pythonBin = getWhisperPython();
+  console.log(`[${jobId}] Using Python: ${pythonBin}`);
+
+  return new Promise((resolve, reject) => {
+    const proc = spawn(pythonBin, [WHISPER_SCRIPT, audioPath, 'base'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+
+    proc.stdout.on('data', (d) => { stdout += d.toString(); });
+    proc.stderr.on('data', (d) => {
+      const line = d.toString().trim();
+      if (line) console.log(`[${jobId}] Whisper: ${line}`);
+      stderr += line + '\n';
+    });
+
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        return reject(new Error(`Whisper script exited with code ${code}. ${stderr}`));
+      }
+      try {
+        const result = JSON.parse(stdout.trim());
+        if (result.error) return reject(new Error(result.error));
+        console.log(`[${jobId}] Whisper done: ${result.words?.length || 0} words`);
+        return resolve({ text: result.text || '', words: result.words || [] });
+      } catch (e) {
+        return reject(new Error(`Failed to parse Whisper output: ${e.message}`));
+      }
+    });
+
+    proc.on('error', (err) => {
+      reject(new Error(`Failed to start Whisper: ${err.message}. Run: npm run setup-whisper`));
+    });
+  });
 }
 
 // Restore sessions from disk on server start
@@ -750,14 +811,6 @@ async function handleGenerateChapters(req, res) {
   const audioPath = join(TEMP_DIR, `${jobId}-audio.mp3`);
 
   try {
-    // Check for API key
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-      res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured in .dev.vars' }));
-      return;
-    }
-
     // Parse the multipart form
     const form = formidable({
       maxFileSize: 2 * 1024 * 1024 * 1024, // 2GB
@@ -775,7 +828,7 @@ async function handleGenerateChapters(req, res) {
     }
 
     // Rename uploaded file to our input path
-    const { rename, stat } = await import('fs/promises');
+    const { rename } = await import('fs/promises');
     await rename(videoFile.filepath, inputPath);
 
     console.log(`\n[${jobId}] === CHAPTER GENERATION ===`);
@@ -785,91 +838,39 @@ async function handleGenerateChapters(req, res) {
     const totalDuration = await getVideoDuration(inputPath);
     console.log(`[${jobId}] Video duration: ${totalDuration.toFixed(2)}s`);
 
-    // Step 2: Extract audio as MP3 (compressed for faster upload to Gemini)
+    // Step 2: Extract audio
     console.log(`[${jobId}] Extracting audio...`);
-    const extractArgs = [
-      '-y',
-      '-i', inputPath,
-      '-vn',                    // No video
-      '-acodec', 'libmp3lame',  // MP3 codec
-      '-ab', '64k',             // Lower bitrate for smaller file (speech doesn't need high quality)
-      '-ar', '16000',           // 16kHz sample rate (good for speech)
-      '-ac', '1',               // Mono
+    await runFFmpeg([
+      '-y', '-i', inputPath,
+      '-vn', '-acodec', 'libmp3lame',
+      '-ab', '64k', '-ar', '16000', '-ac', '1',
       audioPath
-    ];
-    await runFFmpeg(extractArgs, jobId);
+    ], jobId);
 
-    const audioStats = await stat(audioPath);
-    console.log(`\n[${jobId}] Audio extracted: ${(audioStats.size / 1024 / 1024).toFixed(1)} MB`);
+    // Step 3: Transcribe with Whisper Transcriber
+    console.log(`[${jobId}] Transcribing with Whisper...`);
+    const transcription = await runWhisperTranscriber(audioPath, jobId);
+    try { unlinkSync(audioPath); } catch {}
 
-    // Step 3: Read audio file as base64
-    console.log(`[${jobId}] Sending to Gemini for analysis...`);
-    const audioBuffer = readFileSync(audioPath);
-    const audioBase64 = audioBuffer.toString('base64');
+    // Step 4: Send transcript to Claude for chapter analysis
+    console.log(`[${jobId}] Analyzing chapters with Claude...`);
+    const wordSummary = transcription.words.slice(0, 300).map(w => `[${w.start.toFixed(1)}s] ${w.text}`).join(' ');
+    const result = await callClaude({
+      system: 'You are a video chapter analyzer. Return ONLY valid JSON, no markdown.',
+      prompt: `Analyze this video transcript (${totalDuration.toFixed(1)}s long) and identify logical chapter breaks.
 
-    // Step 4: Send to Gemini for transcription and chapter analysis
-    const ai = new GoogleGenAI({ apiKey });
+TRANSCRIPT: "${transcription.text}"
+WORD TIMINGS (first 300 words): ${wordSummary}
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'audio/mp3',
-                data: audioBase64
-              }
-            },
-            {
-              text: `Analyze this audio from a video that is ${totalDuration.toFixed(1)} seconds long.
-
-Your task is to identify logical chapter breaks based on topic changes, new sections, or natural transitions in the content.
-
-For each chapter:
-1. Identify the START timestamp (in seconds from the beginning)
-2. Create a concise, descriptive title (2-6 words)
-
-Guidelines:
-- First chapter should always start at 0 seconds
-- Aim for 3-8 chapters depending on content length and topic diversity
-- Chapters should be at least 30 seconds apart
-- Titles should be engaging and descriptive (good for YouTube)
-- If the content is a tutorial, use action-oriented titles
-- If it's a discussion, summarize the main topic of each section
-
-Return your response as valid JSON with exactly this structure:
+Return JSON:
 {
-  "chapters": [
-    { "start": 0, "title": "Introduction" },
-    { "start": 45.5, "title": "Getting Started" },
-    { "start": 120, "title": "Main Topic" }
-  ],
-  "summary": "Brief 1-2 sentence summary of the video content"
+  "chapters": [{"start": 0, "title": "Introduction"}, {"start": 45.5, "title": "Getting Started"}],
+  "summary": "Brief 1-2 sentence summary"
 }
 
-Only return the JSON, no other text.`
-            }
-          ]
-        }
-      ],
-      config: {
-        responseMimeType: 'application/json',
-      }
+Guidelines: first chapter at 0s, aim for 3-8 chapters, at least 30s apart, engaging YouTube-style titles.`,
+      jsonMode: true,
     });
-
-    const responseText = response.text || '{}';
-    console.log(`[${jobId}] Gemini response received`);
-
-    let result;
-    try {
-      result = JSON.parse(responseText);
-    } catch {
-      // Try to extract JSON from response
-      const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-      result = jsonMatch ? JSON.parse(jsonMatch[0]) : { chapters: [], summary: 'Failed to parse response' };
-    }
 
     // Format chapters for YouTube
     const youtubeChapters = (result.chapters || [])
@@ -1316,13 +1317,6 @@ async function handleSessionChapters(req, res, sessionId) {
   const audioPath = join(session.dir, `audio-${Date.now()}.mp3`);
 
   try {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-      res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured' }));
-      return;
-    }
-
     console.log(`\n[${jobId}] === CHAPTER GENERATION (Session) ===`);
 
     // Find video path - check both legacy currentVideo and new assets system
@@ -1362,61 +1356,25 @@ async function handleSessionChapters(req, res, sessionId) {
     console.log(`[${jobId}] Extracting audio from: ${videoPath}`);
     await runFFmpeg(['-y', '-i', videoPath, '-vn', '-acodec', 'libmp3lame', '-ab', '64k', '-ar', '16000', '-ac', '1', audioPath], jobId);
 
-    const { stat } = await import('fs/promises');
-    const audioStats = await stat(audioPath);
-    console.log(`\n[${jobId}] Audio: ${(audioStats.size / 1024 / 1024).toFixed(1)} MB`);
+    // Transcribe with Whisper
+    console.log(`[${jobId}] Transcribing audio...`);
+    const transcription = await runWhisperTranscriber(audioPath, jobId);
+    try { unlinkSync(audioPath); } catch {}
 
-    // Send to Gemini
-    console.log(`[${jobId}] Analyzing with Gemini...`);
-    const audioBuffer = readFileSync(audioPath);
-    const audioBase64 = audioBuffer.toString('base64');
+    // Send transcript to Claude for chapter analysis
+    console.log(`[${jobId}] Analyzing chapters with Claude...`);
+    const wordSummary = transcription.words.slice(0, 300).map(w => `[${w.start.toFixed(1)}s] ${w.text}`).join(' ');
+    let result = await callClaude({
+      system: 'You are a video chapter analyzer. Return ONLY valid JSON, no markdown.',
+      prompt: `Analyze this video transcript (${totalDuration.toFixed(1)}s) and identify chapter breaks.
 
-    const ai = new GoogleGenAI({ apiKey });
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [{
-        role: 'user',
-        parts: [
-          { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
-          { text: `Analyze this audio from a video that is ${totalDuration.toFixed(1)} seconds long.
+TRANSCRIPT: "${transcription.text}"
+WORD TIMINGS: ${wordSummary}
 
-Identify logical chapter breaks based on topic changes or natural transitions.
-
-For each chapter:
-1. START timestamp (seconds from beginning)
-2. Concise, descriptive title (2-6 words)
-
-Guidelines:
-- First chapter starts at 0
-- Aim for 3-8 chapters
-- At least 30 seconds apart
-- Engaging titles for YouTube
-
-Return JSON: {"chapters": [{"start": 0, "title": "Introduction"}], "summary": "Brief summary"}` }
-        ]
-      }],
-      config: { responseMimeType: 'application/json' }
+Return JSON: {"chapters": [{"start": 0, "title": "Introduction"}], "summary": "Brief summary"}
+Guidelines: first chapter at 0s, aim for 3-8 chapters, at least 30s apart, engaging YouTube-style titles.`,
+      jsonMode: true,
     });
-
-    // Get the response text - handle different SDK versions
-    let responseText = '';
-    if (typeof response.text === 'function') {
-      responseText = await response.text();
-    } else if (response.text) {
-      responseText = response.text;
-    } else if (response.candidates && response.candidates[0]?.content?.parts?.[0]?.text) {
-      responseText = response.candidates[0].content.parts[0].text;
-    }
-
-    console.log(`[${jobId}] Gemini response:`, responseText.substring(0, 500));
-
-    let result;
-    try {
-      result = JSON.parse(responseText || '{}');
-    } catch {
-      const match = (responseText || '').match(/\{[\s\S]*\}/);
-      result = match ? JSON.parse(match[0]) : { chapters: [], summary: '' };
-    }
 
     // If no chapters detected, create automatic chapters based on duration
     if (!result.chapters || result.chapters.length === 0) {
@@ -1650,6 +1608,156 @@ async function handleAssetUpload(req, res, sessionId) {
 
   } catch (error) {
     console.error(`[${sessionId}] Asset upload error:`, error.message);
+    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ error: error.message }));
+  }
+}
+
+// Import all supported media files from a local directory into the session's assets
+async function handleImportMediaassets(req, res, sessionId, url) {
+  const session = getSession(sessionId);
+  if (!session) {
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ error: 'Session not found' }));
+    return;
+  }
+
+  try {
+    console.log(`[${sessionId}] Import request: /import-mediaassets`);
+    const params = url.searchParams;
+    const dirParam = params.get('dir') || 'mediaassets';
+    const maxSizeMBParam = params.get('maxSizeMB');
+    const maxSizeBytes = maxSizeMBParam ? parseFloat(maxSizeMBParam) * 1024 * 1024 : null;
+
+    // Only allow relative paths under project root
+    const basePath = process.cwd();
+    const importDir = join(basePath, dirParam);
+
+    if (!existsSync(importDir)) {
+      res.writeHead(404, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify({ error: `Directory not found: ${dirParam}` }));
+      return;
+    }
+
+    const allowedExt = new Set(['mp4','mov','mkv','webm','mp3','wav','ogg','m4a','aac','jpg','jpeg','png','gif','webp']);
+
+    // Recursively walk directory
+    const walk = (dir) => {
+      const entries = readdirSync(dir, { withFileTypes: true });
+      const files = [];
+      for (const e of entries) {
+        const full = join(dir, e.name);
+        if (e.isDirectory()) files.push(...walk(full));
+        else files.push(full);
+      }
+      return files;
+    };
+
+    const allFiles = walk(importDir);
+
+    // Prevent duplicate filename imports within this session
+    const existingFilenames = new Set(Array.from(session.assets.values()).map(a => a.filename));
+
+    const { copyFile, stat } = await import('fs/promises');
+
+    const imported = [];
+    const skipped = [];
+
+    for (const sourcePath of allFiles) {
+      const ext = (sourcePath.split('.').pop() || '').toLowerCase();
+      if (!allowedExt.has(ext)) {
+        skipped.push({ path: sourcePath, reason: 'unsupported-extension' });
+        continue;
+      }
+
+      const baseName = basename(sourcePath);
+      if (existingFilenames.has(baseName)) {
+        skipped.push({ path: sourcePath, reason: 'duplicate-filename' });
+        continue;
+      }
+
+      const st = await stat(sourcePath);
+      if (maxSizeBytes && st.size > maxSizeBytes) {
+        skipped.push({ path: sourcePath, reason: 'exceeds-max-size' });
+        continue;
+      }
+
+      const isImage = ['jpg','jpeg','png','gif','webp'].includes(ext);
+      const isAudio = ['mp3','wav','aac','m4a','ogg'].includes(ext);
+      const type = isImage ? 'image' : isAudio ? 'audio' : 'video';
+
+      const assetId = randomUUID();
+      const destPath = join(session.assetsDir, `${assetId}.${ext}`);
+      const thumbPath = join(session.assetsDir, `${assetId}_thumb.jpg`);
+
+      // Copy file into session assets dir
+      await copyFile(sourcePath, destPath);
+
+      // Probe
+      let duration = 0, width = 0, height = 0;
+      if (!isAudio) {
+        const info = await getMediaInfo(destPath);
+        duration = info.duration;
+        width = info.width;
+        height = info.height;
+      } else {
+        duration = await getVideoDuration(destPath);
+      }
+
+      // Thumbnail (for video/image)
+      if (!isAudio) {
+        try {
+          await generateThumbnail(destPath, thumbPath, isImage);
+        } catch (e) {
+          console.warn(`[${sessionId}] Thumbnail generation failed for ${baseName}:`, e.message);
+        }
+      }
+
+      const fileStats = await stat(destPath);
+
+      const asset = {
+        id: assetId,
+        type,
+        filename: baseName,
+        path: destPath,
+        thumbPath: existsSync(thumbPath) ? thumbPath : null,
+        duration: isImage ? 5 : duration,
+        size: fileStats.size,
+        width,
+        height,
+        createdAt: Date.now(),
+      };
+
+      session.assets.set(assetId, asset);
+      imported.push({
+        id: assetId,
+        type,
+        filename: baseName,
+        duration: asset.duration,
+        size: asset.size,
+        width: asset.width,
+        height: asset.height,
+        thumbnailUrl: asset.thumbPath ? `/session/${sessionId}/assets/${assetId}/thumbnail` : null,
+        streamUrl: `/session/${sessionId}/assets/${assetId}/stream`,
+      });
+
+      console.log(`[${sessionId}] Imported from mediaassets: ${baseName} (${type}, ${(fileStats.size/1024/1024).toFixed(1)} MB)`);
+    }
+
+    // Persist metadata
+    saveAssetMetadata(session);
+
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({
+      success: true,
+      importedCount: imported.length,
+      skippedCount: skipped.length,
+      imported,
+      skipped,
+    }));
+
+  } catch (error) {
+    console.error(`[${sessionId}] Import mediaassets error:`, error.message);
     res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
     res.end(JSON.stringify({ error: error.message }));
   }
@@ -2357,12 +2465,11 @@ function extractKeywordsFromTranscript(transcript, words) {
   return foundKeywords;
 }
 
-// Transcribe video using OpenAI Whisper API
+// Transcribe video using Whisper Transcriber service (localhost:5050)
 async function transcribeVideo(videoPath, jobId) {
   const audioPath = join(TEMP_DIR, `${jobId}-audio-whisper.mp3`);
 
   try {
-    // Extract audio
     console.log(`[${jobId}] Extracting audio for transcription...`);
     await runFFmpeg([
       '-y', '-i', videoPath,
@@ -2371,51 +2478,9 @@ async function transcribeVideo(videoPath, jobId) {
       audioPath
     ], jobId);
 
-    const { stat } = await import('fs/promises');
-    const audioStats = await stat(audioPath);
-    console.log(`\n[${jobId}] Audio extracted: ${(audioStats.size / 1024 / 1024).toFixed(1)} MB`);
-
-    // Check for OpenAI API key
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-      throw new Error('OPENAI_API_KEY not configured in .dev.vars');
-    }
-
-    // Send to Whisper API
-    console.log(`[${jobId}] Sending to Whisper API...`);
-    const audioBuffer = readFileSync(audioPath);
-    const audioBlob = new Blob([audioBuffer], { type: 'audio/mp3' });
-
-    const formData = new FormData();
-    formData.append('file', audioBlob, 'audio.mp3');
-    formData.append('model', 'whisper-1');
-    formData.append('response_format', 'verbose_json');
-    formData.append('timestamp_granularities[]', 'word');
-
-    const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: formData,
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Whisper API error: ${response.status} - ${errorText}`);
-    }
-
-    const result = await response.json();
-    console.log(`[${jobId}] Transcription complete: ${result.text?.length || 0} characters`);
-
-    // Cleanup
+    const result = await runWhisperTranscriber(audioPath, jobId);
     try { unlinkSync(audioPath); } catch {}
-
-    return {
-      text: result.text || '',
-      words: result.words || [],
-      duration: result.duration || 0,
-    };
+    return { text: result.text, words: result.words, duration: 0 };
 
   } catch (error) {
     try { unlinkSync(audioPath); } catch {}
@@ -2657,67 +2722,7 @@ async function handleGiphyAdd(req, res, sessionId) {
 
 // Handle simple transcription for captions using Gemini (returns word-level timestamps)
 // Check if local Whisper is available
-async function checkLocalWhisper() {
-  return new Promise((resolve) => {
-    const check = spawn('python3', ['-c', 'import whisper; print("ok")']);
-    let output = '';
-    check.stdout.on('data', (data) => { output += data.toString(); });
-    check.on('close', (code) => {
-      resolve(code === 0 && output.includes('ok'));
-    });
-    check.on('error', () => resolve(false));
-  });
-}
-
-// Run local Whisper transcription
-async function runLocalWhisper(audioPath, jobId) {
-  const scriptPath = join(process.cwd(), 'scripts', 'whisper-transcribe.py');
-
-  return new Promise((resolve, reject) => {
-    console.log(`[${jobId}] Running local Whisper...`);
-    const whisperProcess = spawn('python3', [scriptPath, audioPath, 'base']);
-
-    let stdout = '';
-    let stderr = '';
-
-    whisperProcess.stdout.on('data', (data) => { stdout += data.toString(); });
-    whisperProcess.stderr.on('data', (data) => {
-      stderr += data.toString();
-      // Log progress messages
-      const lines = data.toString().split('\n').filter(l => l.trim());
-      lines.forEach(line => console.log(`[${jobId}] Whisper: ${line}`));
-    });
-
-    whisperProcess.on('close', (code) => {
-      if (code !== 0) {
-        // Try to parse JSON error from stdout first
-        try {
-          const result = JSON.parse(stdout);
-          if (result.error) {
-            reject(new Error(`Whisper error: ${result.error}`));
-            return;
-          }
-        } catch (e) {
-          // stdout wasn't valid JSON, fall through to stderr
-        }
-        reject(new Error(`Whisper failed (exit code ${code}): ${stderr.slice(-500)}`));
-        return;
-      }
-      try {
-        const result = JSON.parse(stdout);
-        if (result.error) {
-          reject(new Error(result.error));
-        } else {
-          resolve(result);
-        }
-      } catch (e) {
-        reject(new Error(`Failed to parse Whisper output: ${stdout.slice(0, 200)}`));
-      }
-    });
-
-    whisperProcess.on('error', (err) => reject(err));
-  });
-}
+// (local whisper subprocess removed — using Whisper Transcriber service at localhost:5050)
 
 // Cached transcription helper - avoids re-transcribing the same video
 // Returns { text: string, words: Array<{text, start, end}> }
@@ -2731,15 +2736,6 @@ async function getOrTranscribeVideo(session, videoAsset, jobId) {
 
   console.log(`[${jobId}] Transcribing ${videoAsset.filename}...`);
 
-  // Check available transcription methods
-  const hasLocalWhisper = await checkLocalWhisper();
-  const openaiKey = process.env.OPENAI_API_KEY;
-  const geminiKey = process.env.GEMINI_API_KEY;
-
-  if (!hasLocalWhisper && !openaiKey && !geminiKey) {
-    throw new Error('No transcription method available. Install local Whisper or set OPENAI_API_KEY/GEMINI_API_KEY');
-  }
-
   // Extract audio from video
   const audioPath = join(TEMP_DIR, `${jobId}-transcript-audio.mp3`);
   await runFFmpeg([
@@ -2748,77 +2744,7 @@ async function getOrTranscribeVideo(session, videoAsset, jobId) {
     audioPath
   ], jobId);
 
-  let transcription = { text: '', words: [] };
-
-  // Helper to transcribe with Gemini (always available as fallback if geminiKey exists)
-  const transcribeWithGeminiLocal = async () => {
-    if (!geminiKey) throw new Error('No transcription method available');
-    console.log(`[${jobId}] Using Gemini for transcription...`);
-    const ai = new GoogleGenAI({ apiKey: geminiKey });
-    const audioBuffer = readFileSync(audioPath);
-    const audioBase64 = audioBuffer.toString('base64');
-
-    const result = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [{
-        role: 'user',
-        parts: [
-          { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
-          { text: `Transcribe this audio with word timestamps. Duration: ${videoAsset.duration}s. Return JSON: {"text": "full transcript", "words": [{"text": "word", "start": 0.0, "end": 0.5}]}` }
-        ]
-      }],
-    });
-
-    const respText = result.candidates[0].content.parts[0].text || '';
-    try {
-      return JSON.parse(respText);
-    } catch {
-      const match = respText.match(/\{[\s\S]*\}/);
-      return match ? JSON.parse(match[0]) : { text: respText, words: [] };
-    }
-  };
-
-  if (hasLocalWhisper) {
-    try {
-      console.log(`[${jobId}] Using local Whisper...`);
-      transcription = await runLocalWhisper(audioPath, jobId);
-    } catch (whisperError) {
-      console.log(`[${jobId}] Local Whisper failed: ${whisperError.message}`);
-      console.log(`[${jobId}] Falling back to Gemini...`);
-      transcription = await transcribeWithGeminiLocal();
-    }
-  } else if (openaiKey) {
-    console.log(`[${jobId}] Using OpenAI Whisper API...`);
-    const { FormData, File } = await import('formdata-node');
-    const audioBuffer = readFileSync(audioPath);
-    const formData = new FormData();
-    formData.append('file', new File([audioBuffer], 'audio.mp3', { type: 'audio/mp3' }));
-    formData.append('model', 'whisper-1');
-    formData.append('response_format', 'verbose_json');
-    formData.append('timestamp_granularities[]', 'word');
-
-    const whisperResponse = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${openaiKey}` },
-      body: formData,
-    });
-
-    if (!whisperResponse.ok) {
-      throw new Error(`Whisper API error: ${whisperResponse.status}`);
-    }
-
-    const whisperResult = await whisperResponse.json();
-    transcription = {
-      text: whisperResult.text || '',
-      words: (whisperResult.words || []).map(w => ({
-        text: w.word,
-        start: w.start,
-        end: w.end,
-      })),
-    };
-  } else if (geminiKey) {
-    transcription = await transcribeWithGeminiLocal();
-  }
+  const transcription = await runWhisperTranscriber(audioPath, jobId);
 
   // Clean up audio file
   try { unlinkSync(audioPath); } catch {}
@@ -2932,20 +2858,6 @@ async function handleTranscribe(req, res, sessionId) {
   const audioPath = join(TEMP_DIR, `${jobId}-caption-audio.mp3`);
 
   try {
-    // Check for transcription options in order of preference:
-    // 1. Local Whisper (free, accurate)
-    // 2. OpenAI Whisper API (paid, accurate)
-    // 3. Gemini (paid, less accurate timestamps)
-    const hasLocalWhisper = await checkLocalWhisper();
-    const openaiKey = process.env.OPENAI_API_KEY;
-    const geminiKey = process.env.GEMINI_API_KEY;
-
-    if (!hasLocalWhisper && !openaiKey && !geminiKey) {
-      res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-      res.end(JSON.stringify({ error: 'No transcription method available. Install local Whisper (pip3 install openai-whisper) or set GEMINI_API_KEY in .dev.vars' }));
-      return;
-    }
-
     // Parse request body
     let body = '';
     for await (const chunk of req) {
@@ -2953,21 +2865,7 @@ async function handleTranscribe(req, res, sessionId) {
     }
     const { assetId } = JSON.parse(body || '{}');
 
-    // Determine which method to use
-    const useLocalWhisper = hasLocalWhisper;
-    const useOpenAIWhisper = !hasLocalWhisper && !!openaiKey;
-    const useGemini = !hasLocalWhisper && !openaiKey && !!geminiKey;
-
-    const method = useLocalWhisper ? 'Local Whisper' : useOpenAIWhisper ? 'OpenAI Whisper' : 'Gemini';
-    console.log(`\n[${jobId}] === TRANSCRIBE FOR CAPTIONS (${method}) ===`);
-
-    if (useLocalWhisper) {
-      console.log(`[${jobId}] Using local Whisper for accurate word-level timestamps (free)`);
-    } else if (useOpenAIWhisper) {
-      console.log(`[${jobId}] Using OpenAI Whisper API for accurate word-level timestamps`);
-    } else {
-      console.log(`[${jobId}] Using Gemini (timestamps may drift - install local Whisper for accurate sync)`);
-    }
+    console.log(`\n[${jobId}] === TRANSCRIBE FOR CAPTIONS (Whisper Transcriber) ===`);
 
     // Find the video asset
     let videoAsset = null;
@@ -3013,183 +2911,7 @@ async function handleTranscribe(req, res, sessionId) {
       audioPath
     ], jobId);
 
-    const { stat } = await import('fs/promises');
-    const audioStats = await stat(audioPath);
-    console.log(`[${jobId}] Audio extracted: ${(audioStats.size / 1024 / 1024).toFixed(1)} MB`);
-
-    // Transcribe using the available method
-    let transcription;
-
-    if (useLocalWhisper) {
-      // === Local Whisper - Free and accurate word-level timestamps ===
-      try {
-        transcription = await runLocalWhisper(audioPath, jobId);
-        console.log(`[${jobId}] Local Whisper complete: ${transcription.words?.length || 0} words`);
-      } catch (whisperError) {
-        console.log(`[${jobId}] Local Whisper failed: ${whisperError.message}`);
-        if (geminiKey) {
-          console.log(`[${jobId}] Falling back to Gemini for transcription...`);
-          // Fall through to Gemini transcription below by setting useGemini-like behavior
-          const audioBuffer = readFileSync(audioPath);
-          const audioBase64 = audioBuffer.toString('base64');
-          const ai = new GoogleGenAI({ apiKey: geminiKey });
-
-          const response = await ai.models.generateContent({
-            model: 'gemini-2.0-flash',
-            contents: [{ role: 'user', parts: [
-              { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
-              { text: `Transcribe this audio with word-level timestamps. Duration: ${totalDuration.toFixed(1)}s. Return JSON: {"text": "full text", "words": [{"text": "word", "start": 0.0, "end": 0.5}]}` }
-            ]}]
-          });
-
-          const responseText = response.text || '';
-          try {
-            transcription = JSON.parse(responseText);
-          } catch {
-            const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-            transcription = jsonMatch ? JSON.parse(jsonMatch[0]) : { text: responseText, words: [] };
-          }
-        } else {
-          throw whisperError;
-        }
-      }
-
-    } else if (useOpenAIWhisper) {
-      // === OpenAI Whisper API - Accurate word-level timestamps ===
-      console.log(`[${jobId}] Sending to OpenAI Whisper for transcription...`);
-      const audioBuffer = readFileSync(audioPath);
-
-      // Create FormData for multipart upload
-      const FormData = (await import('formdata-node')).FormData;
-      const { Blob } = await import('buffer');
-
-      const formData = new FormData();
-      formData.append('file', new Blob([audioBuffer], { type: 'audio/mp3' }), 'audio.mp3');
-      formData.append('model', 'whisper-1');
-      formData.append('response_format', 'verbose_json');
-      formData.append('timestamp_granularities[]', 'word');
-
-      const whisperResponse = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${openaiKey}`,
-        },
-        body: formData,
-      });
-
-      if (!whisperResponse.ok) {
-        const errorText = await whisperResponse.text();
-        console.error(`[${jobId}] Whisper API error:`, errorText);
-        throw new Error(`Whisper API error: ${whisperResponse.status} - ${errorText}`);
-      }
-
-      const whisperResult = await whisperResponse.json();
-      console.log(`[${jobId}] Whisper transcription complete: ${whisperResult.words?.length || 0} words`);
-
-      transcription = {
-        text: whisperResult.text || '',
-        words: (whisperResult.words || []).map(w => ({
-          text: w.word || '',
-          start: w.start || 0,
-          end: w.end || 0,
-        }))
-      };
-
-    } else if (useGemini) {
-      // === Gemini - Estimated timestamps (less accurate) ===
-      console.log(`[${jobId}] Sending to Gemini for transcription...`);
-      const audioBuffer = readFileSync(audioPath);
-      const audioBase64 = audioBuffer.toString('base64');
-
-      const ai = new GoogleGenAI({ apiKey: geminiKey });
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.0-flash',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                inlineData: {
-                  mimeType: 'audio/mp3',
-                  data: audioBase64
-                }
-              },
-              {
-                text: `Transcribe this audio with word-level timestamps. The audio is ${totalDuration.toFixed(1)} seconds long.
-
-IMPORTANT: Return ONLY valid JSON, no markdown, no explanation. The response must be parseable JSON.
-
-Return this exact JSON structure:
-{
-  "text": "full transcript text here",
-  "words": [
-    {"text": "word1", "start": 0.0, "end": 0.5},
-    {"text": "word2", "start": 0.5, "end": 1.0}
-  ]
-}
-
-Guidelines:
-- Include every spoken word
-- Timestamps should be in seconds (decimals allowed)
-- "start" is when the word begins, "end" is when it ends
-- Words should be in order
-- Estimate timing based on natural speech patterns if exact timing is unclear
-- Do not include filler sounds like "um" or "uh" unless they're clearly intentional`
-              }
-            ]
-          }
-        ]
-      });
-
-      const responseText = response.text || '';
-      console.log(`[${jobId}] Gemini response length: ${responseText.length} chars`);
-      console.log(`[${jobId}] Gemini raw response:`, responseText.substring(0, 1000));
-
-      // Parse the JSON response
-      try {
-        // First try direct parse
-        transcription = JSON.parse(responseText);
-      } catch (e1) {
-        try {
-          // Try to extract JSON from markdown code blocks
-          const codeBlockMatch = responseText.match(/```(?:json)?\s*([\s\S]*?)```/);
-          if (codeBlockMatch) {
-            transcription = JSON.parse(codeBlockMatch[1].trim());
-          } else {
-            // Try to extract any JSON object
-            const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-            if (jsonMatch) {
-              transcription = JSON.parse(jsonMatch[0]);
-            } else {
-              throw new Error('No JSON found in response');
-            }
-          }
-        } catch (e2) {
-          console.error(`[${jobId}] Failed to parse Gemini response:`, responseText);
-
-          // Last resort: try to create a simple transcription from the text
-          // If Gemini just returned plain text, use that as the transcript
-          if (responseText && responseText.length > 10 && !responseText.startsWith('{')) {
-            console.log(`[${jobId}] Falling back to plain text transcription`);
-            const plainText = responseText.replace(/```[\s\S]*?```/g, '').trim();
-            const wordsArray = plainText.split(/\s+/).filter(w => w.length > 0);
-            const avgWordDuration = totalDuration / wordsArray.length;
-
-            transcription = {
-              text: plainText,
-              words: wordsArray.map((word, i) => ({
-                text: word.replace(/[.,!?;:'"]/g, ''),
-                start: i * avgWordDuration,
-                end: (i + 1) * avgWordDuration,
-              }))
-            };
-          } else {
-            throw new Error('Failed to parse transcription response from Gemini');
-          }
-        }
-      }
-    }
+    const transcription = await runWhisperTranscriber(audioPath, jobId);
 
     // Cleanup
     try { unlinkSync(audioPath); } catch {}
@@ -3205,7 +2927,7 @@ Guidelines:
 
     // Check if transcription is empty
     if (words.length === 0 && (!transcription.text || transcription.text.trim().length === 0)) {
-      console.error(`[${jobId}] Empty transcription - Gemini returned no words`);
+      console.error(`[${jobId}] Empty transcription - no speech detected`);
       console.error(`[${jobId}] This could mean: no speech in video, audio too quiet, or unsupported language`);
 
       res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
@@ -3337,121 +3059,33 @@ async function parseBody(req) {
   return body ? JSON.parse(body) : {};
 }
 
-// Analyze transcript for B-roll opportunities using Gemini
-async function analyzeBrollOpportunities(transcript, words, totalDuration, apiKey) {
-  const ai = new GoogleGenAI({ apiKey });
-
-  const response = await ai.models.generateContent({
-    model: 'gemini-2.0-flash',
-    contents: [{
-      role: 'user',
-      parts: [{
-        text: `Analyze this video transcript and identify 3-5 key moments that would benefit from a visual B-roll image overlay. Consider:
-- Keywords or products mentioned (e.g., "iPhone", "Claude AI", "Tesla")
-- Funny or emphatic moments
-- Important concepts being explained
-- Brand names or people mentioned
-- Abstract concepts that could use visual reinforcement
-
-The video is ${totalDuration.toFixed(1)} seconds long.
-
-Transcript: "${transcript}"
-
-Word timings (for reference): ${JSON.stringify(words.slice(0, 50))}${words.length > 50 ? '...' : ''}
-
-Return a JSON array with this exact structure:
-[
-  {
-    "timestamp": 15.2,
-    "prompt": "minimalist icon of iPhone floating on clean white background, simple flat design",
-    "reason": "product mention",
-    "keyword": "iPhone"
-  }
-]
-
-Guidelines for prompts:
-- Keep prompts concise (10-20 words)
-- Request clean, iconic, simple images suitable for video overlay
-- Use "minimalist", "icon", "simple", "flat design" style descriptors
-- Avoid complex scenes - prefer single subjects with clean backgrounds
-- Images will be 1:1 square format
-
-IMPORTANT: Return ONLY valid JSON array, no markdown, no explanation.`
-      }]
-    }],
-    config: { responseMimeType: 'application/json' }
-  });
-
-  const responseText = response.text || '[]';
-
+// Analyze transcript for B-roll opportunities using Claude
+async function analyzeBrollOpportunities(transcript, words, totalDuration) {
   try {
-    // Try to parse directly
-    const parsed = JSON.parse(responseText);
-    return Array.isArray(parsed) ? parsed : [];
+    const result = await callClaude({
+      system: 'You are a video B-roll analyst. Return ONLY valid JSON array, no markdown.',
+      prompt: `Analyze this video transcript and identify 3-5 key moments for B-roll image overlays.
+
+Video duration: ${totalDuration.toFixed(1)}s
+Transcript: "${transcript}"
+Word timings: ${JSON.stringify(words.slice(0, 50))}${words.length > 50 ? '...' : ''}
+
+Return JSON array:
+[{"timestamp": 15.2, "prompt": "minimalist icon of iPhone, clean white background, flat design", "reason": "product mention", "keyword": "iPhone"}]
+
+Guidelines: concise prompts (10-20 words), clean iconic images, 1:1 square format.`,
+      jsonMode: true,
+    });
+    return Array.isArray(result) ? result : [];
   } catch {
-    // Try to extract JSON from response
-    const match = responseText.match(/\[[\s\S]*\]/);
-    if (match) {
-      try {
-        return JSON.parse(match[0]);
-      } catch {
-        return [];
-      }
-    }
     return [];
   }
 }
 
-// Generate image using Gemini Imagen (Nano Banana)
+// Image generation placeholder - user provides their own image generation service
 async function generateImageWithGemini(prompt, apiKey, outputPath) {
-  const ai = new GoogleGenAI({ apiKey });
-
-  console.log(`    Generating image: "${prompt.substring(0, 50)}..."`);
-
-  try {
-    // Use Gemini's image generation model
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.0-flash-exp-image-generation',
-      contents: [{
-        role: 'user',
-        parts: [{
-          text: `Generate a clean, simple image: ${prompt}.
-Style: minimalist, iconic, suitable for video overlay.
-Format: 1:1 square aspect ratio.
-Background: clean, uncluttered.`
-        }]
-      }],
-      config: {
-        responseModalities: ['image', 'text'],
-      }
-    });
-
-    // Extract image from response
-    const parts = response.candidates?.[0]?.content?.parts || [];
-    console.log(`    Response has ${parts.length} parts`);
-
-    for (const part of parts) {
-      if (part.inlineData?.data) {
-        const imageBuffer = Buffer.from(part.inlineData.data, 'base64');
-        writeFileSync(outputPath, imageBuffer);
-        console.log(`    ✓ Image saved: ${(imageBuffer.length / 1024).toFixed(1)} KB`);
-        return true;
-      }
-      if (part.text) {
-        console.log(`    Part contains text: "${part.text.substring(0, 100)}..."`);
-      }
-    }
-
-    console.warn(`    ⚠️ No image data in response. Model may not support image generation.`);
-    console.warn(`    Response structure:`, JSON.stringify(response.candidates?.[0]?.content || {}).substring(0, 200));
-    return false;
-  } catch (error) {
-    console.error(`    ✗ Image generation failed: ${error.message}`);
-    if (error.message.includes('not found') || error.message.includes('404')) {
-      console.error(`    The model 'gemini-2.0-flash-exp-image-generation' may not be available.`);
-    }
-    return false;
-  }
+  console.warn(`    Image generation not configured. User will provide their own image generation service.`);
+  return false;
 }
 
 // Handle B-roll generation endpoint
@@ -3467,14 +3101,6 @@ async function handleGenerateBroll(req, res, sessionId) {
 
   try {
     console.log(`\n[${jobId}] === GENERATE B-ROLL IMAGES ===`);
-
-    // Check for Gemini API key
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-      res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured in .dev.vars' }));
-      return;
-    }
 
     // Find the original (non-AI-generated) video asset
     let videoAsset = null;
@@ -3503,11 +3129,6 @@ async function handleGenerateBroll(req, res, sessionId) {
     const audioPath = join(TEMP_DIR, `${jobId}-broll-audio.mp3`);
     const totalDuration = await getVideoDuration(videoAsset.path);
 
-    // Check for transcription method
-    const hasLocalWhisper = await checkLocalWhisper();
-    const openaiKey = process.env.OPENAI_API_KEY;
-
-    // Extract audio
     await runFFmpeg([
       '-y', '-i', videoAsset.path,
       '-vn', '-acodec', 'libmp3lame',
@@ -3515,90 +3136,7 @@ async function handleGenerateBroll(req, res, sessionId) {
       audioPath
     ], jobId);
 
-    let transcription;
-    if (hasLocalWhisper) {
-      try {
-        console.log(`[${jobId}]    Using local Whisper...`);
-        transcription = await runLocalWhisper(audioPath, jobId);
-      } catch (whisperError) {
-        console.log(`[${jobId}]    Local Whisper failed: ${whisperError.message}`);
-        console.log(`[${jobId}]    Falling back to Gemini...`);
-        const audioBuffer = readFileSync(audioPath);
-        const audioBase64 = audioBuffer.toString('base64');
-        const ai = new GoogleGenAI({ apiKey });
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.0-flash',
-          contents: [{ role: 'user', parts: [
-            { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
-            { text: `Transcribe this audio with word timestamps. Duration: ${totalDuration}s. Return JSON: {"text": "...", "words": [{"text": "word", "start": 0.0, "end": 0.5}]}` }
-          ]}]
-        });
-        const respText = response.text || '';
-        try {
-          transcription = JSON.parse(respText);
-        } catch {
-          const match = respText.match(/\{[\s\S]*\}/);
-          transcription = match ? JSON.parse(match[0]) : { text: respText, words: [] };
-        }
-      }
-    } else if (openaiKey) {
-      console.log(`[${jobId}]    Using OpenAI Whisper API...`);
-      const audioBuffer = readFileSync(audioPath);
-      const FormData = (await import('formdata-node')).FormData;
-      const { Blob } = await import('buffer');
-
-      const formData = new FormData();
-      formData.append('file', new Blob([audioBuffer], { type: 'audio/mp3' }), 'audio.mp3');
-      formData.append('model', 'whisper-1');
-      formData.append('response_format', 'verbose_json');
-      formData.append('timestamp_granularities[]', 'word');
-
-      const whisperResponse = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${openaiKey}` },
-        body: formData,
-      });
-
-      if (!whisperResponse.ok) {
-        throw new Error(`Whisper API error: ${whisperResponse.status}`);
-      }
-
-      const whisperResult = await whisperResponse.json();
-      transcription = {
-        text: whisperResult.text || '',
-        words: (whisperResult.words || []).map(w => ({
-          text: w.word || '',
-          start: w.start || 0,
-          end: w.end || 0,
-        }))
-      };
-    } else {
-      // Use Gemini for transcription
-      console.log(`[${jobId}]    Using Gemini for transcription...`);
-      const audioBuffer = readFileSync(audioPath);
-      const audioBase64 = audioBuffer.toString('base64');
-
-      const ai = new GoogleGenAI({ apiKey });
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.0-flash',
-        contents: [{
-          role: 'user',
-          parts: [
-            { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
-            { text: `Transcribe this audio with word timestamps. Duration: ${totalDuration}s. Return JSON: {"text": "...", "words": [{"text": "word", "start": 0.0, "end": 0.5}]}` }
-          ]
-        }]
-      });
-
-      const respText = response.text || '';
-      try {
-        transcription = JSON.parse(respText);
-      } catch {
-        const match = respText.match(/\{[\s\S]*\}/);
-        transcription = match ? JSON.parse(match[0]) : { text: respText, words: [] };
-      }
-    }
-
+    const transcription = await runWhisperTranscriber(audioPath, jobId);
     try { unlinkSync(audioPath); } catch {}
 
     console.log(`[${jobId}]    Transcript: "${transcription.text.substring(0, 100)}..."`);
@@ -3609,8 +3147,7 @@ async function handleGenerateBroll(req, res, sessionId) {
     const opportunities = await analyzeBrollOpportunities(
       transcription.text,
       transcription.words || [],
-      totalDuration,
-      apiKey
+      totalDuration
     );
 
     console.log(`[${jobId}]    Found ${opportunities.length} B-roll opportunities`);
@@ -3813,13 +3350,6 @@ async function handleGenerateAnimation(req, res, sessionId) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured' }));
-    return;
-  }
-
   try {
     const body = await parseBody(req);
     const { description, videoAssetId, startTime, endTime, attachedAssetIds, fps = 30, width = 1920, height = 1080, durationSeconds } = body;
@@ -3867,13 +3397,9 @@ async function handleGenerateAnimation(req, res, sessionId) {
               // Use AI to identify the relevant part of the video based on the description
               console.log(`[${jobId}] Using AI to identify relevant video segment...`);
 
-              const ai = new GoogleGenAI({ apiKey });
-              const segmentResult = await ai.models.generateContent({
-                model: 'gemini-2.0-flash',
-                contents: [{
-                  role: 'user',
-                  parts: [{
-                    text: `Given this video transcript and an animation request, identify the most relevant time segment.
+              const segmentData = await callClaude({
+                system: 'You identify relevant video segments. Return ONLY valid JSON, no markdown.',
+                prompt: `Given this video transcript and an animation request, identify the most relevant time segment.
 
 VIDEO TRANSCRIPT (with word timestamps):
 ${transcription.words?.slice(0, 200).map(w => `[${w.start.toFixed(1)}s] ${w.text}`).join(' ') || transcription.text.substring(0, 2000)}
@@ -3882,29 +3408,13 @@ ANIMATION REQUEST: "${description}"
 
 VIDEO DURATION: ${videoAsset.duration}s
 
-Analyze the request and determine:
-1. Which part of the video is most relevant to this animation
-2. The start and end times of the relevant segment
+Return ONLY JSON: {"startTime": <seconds>, "endTime": <seconds>, "reasoning": "explanation"}
 
-Return ONLY JSON (no markdown):
-{
-  "startTime": <seconds>,
-  "endTime": <seconds>,
-  "reasoning": "brief explanation of why this segment is relevant"
-}
-
-If the animation seems to be for the intro (beginning), use startTime: 0.
-If it's for the outro (ending), use times near the end.
-If it's about a specific topic mentioned in the transcript, find where that topic is discussed.
-If unclear or general, use the middle third of the video.`
-                  }]
-                }],
+If intro: use startTime:0. If outro: use end times. If unclear: use middle third.`,
+                jsonMode: true,
               });
 
               try {
-                const segmentText = segmentResult.candidates[0].content.parts[0].text;
-                const cleanedSegment = segmentText.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-                const segmentData = JSON.parse(cleanedSegment);
 
                 if (segmentData.startTime !== undefined && segmentData.endTime !== undefined) {
                   detectedTimeRange = {
@@ -3999,10 +3509,8 @@ CRITICAL REQUIREMENTS:
       }
     }
 
-    // Step 1: Use Gemini to generate scene data
-    console.log(`[${jobId}] Generating scenes with Gemini...`);
-
-    const ai = new GoogleGenAI({ apiKey });
+    // Step 1: Use Claude to generate scene data
+    console.log(`[${jobId}] Generating scenes with Claude...`);
 
     const prompt = `You are a motion graphics designer. Create a JSON scene structure for an animated video based on this description:
 
@@ -4178,22 +3686,11 @@ ${attachedAssetIds?.length ? `- IMPORTANT: Include media scenes to showcase the 
 - For product shots, use "phone-frame" or "circle" mediaStyle
 - For videos, consider using slow-mo (videoPlaybackRate: 0.5) for dramatic moments` : ''}`;
 
-    const result = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    });
-
     let sceneData;
     try {
-      const responseText = result.candidates[0].content.parts[0].text;
-      // Clean up response - remove markdown code blocks if present
-      const cleanedResponse = responseText
-        .replace(/```json\n?/g, '')
-        .replace(/```\n?/g, '')
-        .trim();
-      sceneData = JSON.parse(cleanedResponse);
+      sceneData = await callClaude({ prompt, jsonMode: true });
     } catch (parseError) {
-      console.error(`[${jobId}] Failed to parse Gemini response:`, parseError);
+      console.error(`[${jobId}] Failed to parse Claude response:`, parseError);
       throw new Error('Failed to parse AI-generated scene data');
     }
 
@@ -4214,7 +3711,7 @@ ${attachedAssetIds?.length ? `- IMPORTANT: Include media scenes to showcase the 
       const targetFrames = Math.round(durationSeconds * fps);
       if (totalDuration !== targetFrames && totalDuration > 0) {
         const scale = targetFrames / totalDuration;
-        console.log(`[${jobId}] ⏱️ Adjusting duration: Gemini gave ${totalDuration} frames (${(totalDuration / fps).toFixed(1)}s), user requested ${durationSeconds}s (${targetFrames} frames). Scale: ${scale.toFixed(2)}x`);
+        console.log(`[${jobId}] ⏱️ Adjusting duration: Claude gave ${totalDuration} frames (${(totalDuration / fps).toFixed(1)}s), user requested ${durationSeconds}s (${targetFrames} frames). Scale: ${scale.toFixed(2)}x`);
         for (const scene of sceneData.scenes) {
           const oldDuration = scene.duration;
           scene.duration = Math.max(1, Math.round(scene.duration * scale));
@@ -4513,13 +4010,6 @@ async function handleEditAnimation(req, res, sessionId) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured' }));
-    return;
-  }
-
   try {
     const body = await parseBody(req);
     const { assetId, editPrompt, assets: availableAssets, v1Context, fps = 30, width = 1920, height = 1080 } = body;
@@ -4654,10 +4144,8 @@ To include an asset in a scene, use:
 }`;
     }
 
-    // Use Gemini to modify the scene data
-    console.log(`[${jobId}] Modifying scenes with Gemini...`);
-
-    const ai = new GoogleGenAI({ apiKey });
+    // Use Claude to modify the scene data
+    console.log(`[${jobId}] Modifying scenes with Claude...`);
 
     const prompt = `You are editing an EXISTING Remotion animation. The user wants to make a SPECIFIC change.
 
@@ -4773,22 +4261,11 @@ When transcript context is available, you can use it to:
 
 Return ONLY the complete JSON structure with your minimal change applied. No markdown, no explanation.`;
 
-    // Use Gemini 3.0 Pro for better instruction following on edits
-    const result = await ai.models.generateContent({
-      model: 'gemini-3-pro-preview',
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    });
-
     let newSceneData;
     try {
-      const responseText = result.candidates[0].content.parts[0].text;
-      const cleanedResponse = responseText
-        .replace(/```json\n?/g, '')
-        .replace(/```\n?/g, '')
-        .trim();
-      newSceneData = JSON.parse(cleanedResponse);
+      newSceneData = await callClaude({ prompt, jsonMode: true });
     } catch (parseError) {
-      console.error(`[${jobId}] Failed to parse Gemini response:`, parseError);
+      console.error(`[${jobId}] Failed to parse Claude response:`, parseError);
       throw new Error('Failed to parse AI-modified scene data');
     }
 
@@ -4927,12 +4404,10 @@ async function handleGenerateImage(req, res, sessionId) {
 
   const falApiKey = process.env.FAL_KEY || process.env.FAL_API_KEY;
   if (!falApiKey) {
-    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end(JSON.stringify({ error: 'FAL_KEY or FAL_API_KEY not configured in .dev.vars' }));
+    res.writeHead(501, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ error: 'Image generation not configured. Bring your own image generation service.' }));
     return;
   }
-
-  const geminiApiKey = process.env.GEMINI_API_KEY;
 
   try {
     const body = await parseBody(req);
@@ -4954,69 +4429,7 @@ async function handleGenerateImage(req, res, sessionId) {
     console.log(`[${jobId}] User prompt: ${prompt}`);
     console.log(`[${jobId}] Aspect ratio: ${aspectRatio}, Resolution: ${resolution}`);
 
-    // Enhance prompt using Gemini for better image generation results
-    let enhancedPrompt = prompt;
-    if (geminiApiKey) {
-      try {
-        console.log(`[${jobId}] Enhancing prompt with Picasso AI...`);
-        const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-
-        const systemPrompt = `You are Picasso, an expert AI prompt engineer specializing in image generation. Your role is to transform simple user requests into detailed, visually compelling prompts that produce stunning images.
-
-## Your Expertise
-- Deep knowledge of photography, cinematography, art styles, and visual composition
-- Understanding of lighting (golden hour, studio, dramatic, soft, etc.)
-- Mastery of artistic movements (impressionism, surrealism, photorealism, etc.)
-- Knowledge of camera perspectives, lenses, and depth of field
-- Understanding of color theory and mood creation
-
-## Prompt Enhancement Guidelines
-
-1. **Visual Details**: Add specific visual elements - textures, materials, colors, patterns
-2. **Lighting**: Specify lighting conditions that enhance the mood (soft diffused light, dramatic rim lighting, golden hour glow, neon accents)
-3. **Composition**: Include framing, perspective, and focal points (close-up, wide shot, bird's eye view, rule of thirds)
-4. **Style**: Add artistic style when appropriate (cinematic, photorealistic, digital art, oil painting, etc.)
-5. **Atmosphere**: Include mood and atmosphere descriptors (ethereal, moody, vibrant, serene, dynamic)
-6. **Quality Markers**: Add quality enhancers (highly detailed, 8K, professional photography, masterpiece)
-
-## Rules
-- Keep the enhanced prompt under 200 words
-- Preserve the user's core intent - don't change WHAT they want, enhance HOW it looks
-- Don't add text/words to appear in the image unless requested
-- Output ONLY the enhanced prompt, no explanations or markdown
-- Make every image feel premium, professional, and visually striking
-
-## Examples
-
-User: "a cat sitting on a windowsill"
-Enhanced: "A majestic tabby cat lounging on a sun-drenched windowsill, soft golden hour light streaming through sheer curtains, dust particles floating in the warm light beams, cozy interior with potted plants, shallow depth of field, photorealistic, intimate portrait style, warm amber and cream color palette, highly detailed fur texture"
-
-User: "cyberpunk city"
-Enhanced: "Sprawling cyberpunk metropolis at night, towering neon-lit skyscrapers piercing through low-hanging smog, holographic advertisements reflecting off rain-slicked streets, flying vehicles with glowing thrusters, diverse crowd of augmented humans, pink and cyan neon color scheme, cinematic wide-angle shot, blade runner aesthetic, volumetric fog, raytraced reflections, 8K ultra detailed"
-
-User: "a peaceful forest"
-Enhanced: "Ancient moss-covered forest with towering redwood trees, ethereal morning mist weaving between massive trunks, soft dappled sunlight filtering through the dense canopy, ferns and wildflowers carpeting the forest floor, a gentle stream with crystal-clear water, mystical and serene atmosphere, nature photography style, rich greens and earth tones, depth and scale, photorealistic, National Geographic quality"`;
-
-        const result = await ai.models.generateContent({
-          model: 'gemini-2.0-flash',
-          contents: [{
-            role: 'user',
-            parts: [{ text: `Enhance this image prompt:\n\n"${prompt}"` }]
-          }],
-          systemInstruction: systemPrompt,
-        });
-
-        const enhanced = result.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-        if (enhanced && enhanced.length > 10) {
-          enhancedPrompt = enhanced;
-          console.log(`[${jobId}] Enhanced prompt: ${enhancedPrompt.substring(0, 100)}...`);
-        }
-      } catch (enhanceError) {
-        console.warn(`[${jobId}] Prompt enhancement failed, using original:`, enhanceError.message);
-      }
-    } else {
-      console.log(`[${jobId}] No GEMINI_API_KEY, using original prompt`);
-    }
+    const enhancedPrompt = prompt;
 
     // Call fal.ai nano-banana-pro API with enhanced prompt
     console.log(`[${jobId}] Sending to fal.ai...`);
@@ -5138,8 +4551,6 @@ async function handleGenerateVideo(req, res, sessionId) {
     return;
   }
 
-  const geminiApiKey = process.env.GEMINI_API_KEY;
-
   try {
     const body = await parseBody(req);
     const { prompt, imageAssetId, duration = 5 } = body;
@@ -5170,53 +4581,7 @@ async function handleGenerateVideo(req, res, sessionId) {
     console.log(`[${jobId}] Source image: ${imageAsset.filename}`);
     console.log(`[${jobId}] Duration: ${duration}s`);
 
-    // Enhance prompt using Gemini for better video generation
-    let enhancedPrompt = prompt;
-    if (geminiApiKey) {
-      try {
-        console.log(`[${jobId}] Enhancing prompt with DiCaprio AI...`);
-        const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-
-        const systemPrompt = `You are DiCaprio, an expert AI prompt engineer specializing in image-to-video generation. Your role is to transform simple motion requests into detailed, cinematic prompts that produce stunning videos.
-
-## Your Expertise
-- Deep knowledge of cinematography, camera movements, and film techniques
-- Understanding of timing, pacing, and motion dynamics
-- Mastery of visual storytelling through movement
-- Knowledge of video generation model capabilities
-
-## Prompt Enhancement Guidelines
-
-1. **Camera Movement**: Be specific about camera motion (dolly, pan, tilt, zoom, crane, tracking, handheld)
-2. **Motion Direction**: Specify direction and speed (slow zoom in, gentle pan left, dynamic push forward)
-3. **Subject Motion**: Describe how elements in the scene should move (hair flowing, leaves rustling, water rippling)
-4. **Atmosphere**: Include atmospheric effects (light rays moving, dust particles, fog drifting)
-5. **Timing**: Use terms like "gradual", "sudden", "rhythmic", "smooth", "cinematic"
-
-## Response Format
-Return ONLY the enhanced prompt text. No explanations, no quotes, no markdown.
-
-## Example Input -> Output
-Input: "make it move"
-Output: "Cinematic slow zoom in with subtle parallax movement, gentle ambient motion with soft light rays drifting through the scene, atmospheric particles floating in the air, smooth and dreamlike camera drift"
-
-Input: "zoom out"
-Output: "Epic reveal shot with slow cinematic zoom out, camera gently pulling back to reveal the full scene, subtle atmospheric haze and soft light flares, smooth dolly movement with slight vertical lift"`;
-
-        const result = await ai.models.generateContent({
-          model: 'gemini-2.0-flash',
-          contents: [
-            { role: 'user', parts: [{ text: systemPrompt }] },
-            { role: 'user', parts: [{ text: `Enhance this video motion prompt: "${prompt}"` }] }
-          ],
-        });
-
-        enhancedPrompt = result.candidates[0].content.parts[0].text.trim();
-        console.log(`[${jobId}] Enhanced prompt: ${enhancedPrompt.substring(0, 100)}...`);
-      } catch (e) {
-        console.log(`[${jobId}] Prompt enhancement failed, using original: ${e.message}`);
-      }
-    }
+    const enhancedPrompt = prompt;
 
     // Upload image to fal.ai storage to get a URL (handles large files)
     console.log(`[${jobId}] Uploading image to fal.ai storage...`);
@@ -5370,8 +4735,6 @@ async function handleRestyleVideo(req, res, sessionId) {
     return;
   }
 
-  const geminiApiKey = process.env.GEMINI_API_KEY;
-
   try {
     const body = await parseBody(req);
     const { prompt, videoAssetId } = body;
@@ -5401,40 +4764,7 @@ async function handleRestyleVideo(req, res, sessionId) {
     console.log(`[${jobId}] User prompt: ${prompt}`);
     console.log(`[${jobId}] Source video: ${videoAsset.filename}`);
 
-    // Enhance prompt using Gemini for better style transfer
-    let enhancedPrompt = prompt;
-    if (geminiApiKey) {
-      try {
-        console.log(`[${jobId}] Enhancing style prompt with AI...`);
-        const ai = new GoogleGenAI({ apiKey: geminiApiKey });
-
-        const result = await ai.models.generateContent({
-          model: 'gemini-2.0-flash',
-          contents: [{
-            role: 'user',
-            parts: [{
-              text: `You are an expert at writing prompts for AI video style transfer. Transform this simple style request into a detailed, cinematic prompt that will produce stunning results.
-
-User request: "${prompt}"
-
-Write a detailed prompt describing the visual style. Include:
-- Color grading and mood
-- Texture and grain quality
-- Lighting style
-- Overall aesthetic
-- Any specific visual effects
-
-Return ONLY the enhanced prompt, no explanations.`
-            }]
-          }],
-        });
-
-        enhancedPrompt = result.candidates[0].content.parts[0].text.trim();
-        console.log(`[${jobId}] Enhanced prompt: ${enhancedPrompt.substring(0, 100)}...`);
-      } catch (e) {
-        console.log(`[${jobId}] Prompt enhancement failed, using original: ${e.message}`);
-      }
-    }
+    const enhancedPrompt = prompt;
 
     // Compress video for upload (fal.ai has size limits)
     const compressedPath = join(TEMP_DIR, `${jobId}-compressed.mp4`);
@@ -5772,13 +5102,6 @@ async function handleGenerateBatchAnimations(req, res, sessionId) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured' }));
-    return;
-  }
-
   try {
     const body = await parseBody(req);
     const { count = 5, fps = 30, width = 1920, height = 1080 } = body;
@@ -5816,63 +5139,22 @@ async function handleGenerateBatchAnimations(req, res, sessionId) {
 
     console.log(`[${jobId}] Transcription: ${transcription.text.substring(0, 200)}...`);
 
-    // Step 2: Use Gemini to plan animations across the video
-    console.log(`[${jobId}] Step 2: Planning ${count} animations with AI...`);
+    // Step 2: Use Claude to plan animations across the video
+    console.log(`[${jobId}] Step 2: Planning ${count} animations with Claude...`);
 
-    const ai = new GoogleGenAI({ apiKey });
-    const planResult = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [{
-        role: 'user',
-        parts: [{
-          text: `You are a video editor planning motion graphics animations for a video. Analyze this transcript and plan exactly ${count} animations that would enhance the video.
+    const animationPlan = await callClaude({
+      system: 'You plan motion graphics animations for videos. Return ONLY valid JSON, no markdown.',
+      prompt: `Plan exactly ${count} animations for this video.
 
-VIDEO TRANSCRIPT:
-"${transcription.text}"
+VIDEO TRANSCRIPT: "${transcription.text}"
+VIDEO DURATION: ${videoAsset.duration}s
+WORD TIMESTAMPS: ${transcription.words?.slice(0, 100).map(w => `[${w.start.toFixed(1)}s] ${w.text}`).join(' ') || 'Not available'}
 
-VIDEO DURATION: ${videoAsset.duration} seconds
+Return JSON: {"animations": [{"type": "intro"|"highlight"|"transition"|"callout"|"outro", "startTime": <seconds>, "duration": <3-5>, "title": "title", "description": "description", "relevantContent": "context"}]}
 
-WORD TIMESTAMPS (for timing reference):
-${transcription.words?.slice(0, 100).map(w => `[${w.start.toFixed(1)}s] ${w.text}`).join(' ') || 'Not available'}
-
-Plan exactly ${count} animations. Each should:
-1. Be placed at a strategic moment in the video (intro, key points, transitions, outro)
-2. Have a specific purpose (introduce topic, highlight key point, transition, call-to-action, etc.)
-3. Be relevant to the content being discussed at that timestamp
-
-Return ONLY valid JSON (no markdown):
-{
-  "animations": [
-    {
-      "type": "intro" | "highlight" | "transition" | "callout" | "outro",
-      "startTime": <seconds where animation should appear>,
-      "duration": <animation duration in seconds, typically 3-5>,
-      "title": "<short title for the animation>",
-      "description": "<detailed description of what the animation should show, including specific text, colors, style>",
-      "relevantContent": "<what the video is discussing at this point>"
-    }
-  ]
-}
-
-Guidelines:
-- First animation should typically be an intro (startTime: 0)
-- Last animation could be an outro or call-to-action
-- Space animations throughout the video, not clustered together
-- Each animation should enhance understanding or engagement
-- Be specific about visual style, colors, and text content`
-        }]
-      }],
+Guidelines: first=intro at 0, last=outro/cta, space evenly, be specific about visuals.`,
+      jsonMode: true,
     });
-
-    let animationPlan;
-    try {
-      const planText = planResult.candidates[0].content.parts[0].text;
-      const cleanedPlan = planText.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-      animationPlan = JSON.parse(cleanedPlan);
-    } catch (parseError) {
-      console.error(`[${jobId}] Failed to parse animation plan:`, parseError);
-      throw new Error('Failed to parse AI animation plan');
-    }
 
     console.log(`[${jobId}] Planned ${animationPlan.animations.length} animations`);
     animationPlan.animations.forEach((a, i) => {
@@ -5893,55 +5175,19 @@ Guidelines:
       const propsPath = join(session.dir, `${jobId}-batch-${i}-props.json`);
       const sceneDataPath = join(session.dir, `${assetId}-scenes.json`);
 
-      // Generate scene data with Gemini
-      const sceneResult = await ai.models.generateContent({
-        model: 'gemini-2.0-flash',
-        contents: [{
-          role: 'user',
-          parts: [{
-            text: `Create a Remotion animation for this video moment.
-
-ANIMATION TYPE: ${plan.type}
-TITLE: ${plan.title}
-DESCRIPTION: ${plan.description}
-CONTEXT: ${plan.relevantContent}
-DURATION: ${plan.duration} seconds (${plan.duration * fps} frames)
-
-Generate a scene-based animation. Return ONLY valid JSON:
-{
-  "scenes": [
-    {
-      "id": "scene-1",
-      "type": "title" | "bullets" | "stats" | "quote" | "callToAction" | "transition",
-      "duration": <frames>,
-      "content": {
-        "title": "optional title text",
-        "subtitle": "optional subtitle",
-        "items": [{"label": "item text", "icon": "optional emoji"}],
-        "stats": [{"value": "100%", "label": "stat name"}],
-        "quote": "quote text",
-        "author": "quote author",
-        "buttonText": "CTA text",
-        "backgroundColor": "#hex",
-        "textColor": "#hex",
-        "accentColor": "#hex"
-      }
-    }
-  ],
-  "totalDuration": <total frames>,
-  "backgroundColor": "#1a1a2e"
-}
-
-Make it visually engaging with good color choices. Use 2-4 scenes for variety.`
-          }]
-        }],
-      });
-
+      // Generate scene data with Claude
       let sceneData;
       try {
-        const sceneText = sceneResult.candidates[0].content.parts[0].text;
-        const cleanedScene = sceneText.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-        sceneData = JSON.parse(cleanedScene);
+        sceneData = await callClaude({
+          system: 'You create Remotion animation scene data. Return ONLY valid JSON, no markdown.',
+          prompt: `Create animation scenes for: ${plan.title}
+TYPE: ${plan.type} | CONTEXT: ${plan.relevantContent} | DURATION: ${plan.duration}s (${plan.duration * fps} frames)
+
+Return JSON: {"scenes": [{"id": "scene-1", "type": "title"|"features"|"stats"|"text", "duration": <frames>, "content": {"title": "...", "subtitle": "...", "color": "#hex", "backgroundColor": "#hex"}}], "totalDuration": <frames>}
+
+Use 2-4 scenes, vibrant colors, make it visually engaging.`,
+          jsonMode: true,
+        });
       } catch (parseError) {
         console.error(`[${jobId}] Failed to parse scene data for animation ${i + 1}, using fallback`);
         // Create a simple fallback animation
@@ -6089,13 +5335,6 @@ async function handleAnalyzeForAnimation(req, res, sessionId) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured' }));
-    return;
-  }
-
   try {
     const body = await parseBody(req);
     const { assetId, type = 'intro', description, startTime, endTime } = body;
@@ -6161,83 +5400,7 @@ async function handleAnalyzeForAnimation(req, res, sessionId) {
     const analyzedDuration = hasTimeRange ? segmentDuration : totalDuration;
 
     let transcription;
-    const hasLocalWhisper = await checkLocalWhisper();
-    const openaiKey = process.env.OPENAI_API_KEY;
-
-    // Helper function to transcribe with Gemini (always available as fallback)
-    const transcribeWithGemini = async () => {
-      console.log(`[${jobId}]    Using Gemini for transcription...`);
-      const ai = new GoogleGenAI({ apiKey });
-      const audioBuffer = readFileSync(audioPath);
-      const fileSizeKB = audioBuffer.length / 1024;
-      console.log(`[${jobId}]    Audio file size: ${fileSizeKB.toFixed(1)}KB`);
-
-      // Check if audio file is too small (likely no audio track in video)
-      if (audioBuffer.length < 1000) {
-        console.log(`[${jobId}]    Audio file too small, video may have no audio track`);
-        return { text: '', words: [] };
-      }
-
-      const audioBase64 = audioBuffer.toString('base64');
-
-      const result = await ai.models.generateContent({
-        model: 'gemini-2.0-flash',
-        contents: [{
-          role: 'user',
-          parts: [
-            { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
-            { text: `Transcribe this audio. Return ONLY the text content. Duration: ${analyzedDuration.toFixed(1)}s` }
-          ]
-        }],
-      });
-
-      return {
-        text: result.candidates?.[0]?.content?.parts?.[0]?.text || '',
-        words: [],
-      };
-    };
-
-    if (hasLocalWhisper) {
-      try {
-        console.log(`[${jobId}]    Using local Whisper...`);
-        transcription = await runLocalWhisper(audioPath, jobId);
-      } catch (whisperError) {
-        console.log(`[${jobId}]    Local Whisper failed: ${whisperError.message}`);
-        console.log(`[${jobId}]    Falling back to Gemini...`);
-        transcription = await transcribeWithGemini();
-      }
-    } else if (openaiKey) {
-      console.log(`[${jobId}]    Using OpenAI Whisper API...`);
-      const FormData = (await import('node-fetch')).default.FormData || global.FormData;
-      const formData = new FormData();
-      formData.append('file', createReadStream(audioPath));
-      formData.append('model', 'whisper-1');
-      formData.append('response_format', 'verbose_json');
-      formData.append('timestamp_granularities[]', 'word');
-
-      const whisperResponse = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${openaiKey}` },
-        body: formData,
-      });
-
-      if (!whisperResponse.ok) {
-        throw new Error(`Whisper API error: ${whisperResponse.status}`);
-      }
-
-      const whisperResult = await whisperResponse.json();
-      transcription = {
-        text: whisperResult.text || '',
-        words: (whisperResult.words || []).map(w => ({
-          text: w.word,
-          start: w.start,
-          end: w.end,
-        })),
-      };
-    } else {
-      // Use Gemini as fallback
-      transcription = await transcribeWithGemini();
-    }
+    transcription = await runWhisperTranscriber(audioPath, jobId);
 
     console.log(`[${jobId}] Transcription complete: ${transcription.text.substring(0, 100)}...`);
 
@@ -6246,8 +5409,6 @@ async function handleAnalyzeForAnimation(req, res, sessionId) {
 
     // Step 2: Generate animation concept (scenes) without rendering
     console.log(`[${jobId}] Step 2: Generating animation concept...`);
-
-    const genAI = new GoogleGenAI({ apiKey });
 
     const typePrompts = {
       intro: `Create an engaging INTRO animation that hooks viewers and introduces the video topic.
@@ -6329,21 +5490,15 @@ IMPORTANT: The animation content should directly relate to the video's actual to
 Use specific terms, concepts, and themes from the transcript.
 Feel free to add a GIF scene for reactions or emphasis when appropriate!`;
 
-    const sceneResult = await genAI.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [{ role: 'user', parts: [{ text: scenePrompt }] }],
-    });
-
     let sceneData;
     try {
-      const responseText = sceneResult.candidates[0].content.parts[0].text;
-      const cleanedResponse = responseText
-        .replace(/```json\n?/g, '')
-        .replace(/```\n?/g, '')
-        .trim();
-      sceneData = JSON.parse(cleanedResponse);
+      sceneData = await callClaude({
+        system: 'You are a motion graphics designer. Return ONLY valid JSON, no markdown.',
+        prompt: scenePrompt,
+        jsonMode: true,
+      });
     } catch (parseError) {
-      console.error(`[${jobId}] Failed to parse Gemini response:`, parseError);
+      console.error(`[${jobId}] Failed to parse Claude response:`, parseError);
       throw new Error('Failed to parse AI-generated scene data');
     }
 
@@ -6635,13 +5790,6 @@ async function handleGenerateTranscriptAnimation(req, res, sessionId) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured' }));
-    return;
-  }
-
   try {
     const body = await parseBody(req);
     const { fps = 30, width = 1920, height = 1080 } = body;
@@ -6677,85 +5825,14 @@ async function handleGenerateTranscriptAnimation(req, res, sessionId) {
       audioPath
     ], jobId);
 
-    // Check transcription method
-    const hasLocalWhisper = await checkLocalWhisper();
-    const openaiKey = process.env.OPENAI_API_KEY;
-
-    // Helper for Gemini fallback
-    const transcribeWithGeminiForAnimation = async () => {
-      console.log(`[${jobId}]    Using Gemini for transcription...`);
-      const audioBuffer = readFileSync(audioPath);
-      const audioBase64 = audioBuffer.toString('base64');
-      const ai = new GoogleGenAI({ apiKey });
-      const geminiResponse = await ai.models.generateContent({
-        model: 'gemini-2.0-flash',
-        contents: [{ role: 'user', parts: [
-          { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
-          { text: `Transcribe this audio with word timestamps. Duration: ${totalDuration}s. Return JSON: {"text": "...", "words": [{"text": "word", "start": 0.0, "end": 0.5}]}` }
-        ]}]
-      });
-      const respText = geminiResponse.text || '';
-      try {
-        return JSON.parse(respText);
-      } catch {
-        const match = respText.match(/\{[\s\S]*\}/);
-        return match ? JSON.parse(match[0]) : { text: respText, words: [] };
-      }
-    };
-
-    let transcription;
-    if (hasLocalWhisper) {
-      try {
-        console.log(`[${jobId}]    Using local Whisper...`);
-        transcription = await runLocalWhisper(audioPath, jobId);
-      } catch (whisperError) {
-        console.log(`[${jobId}]    Local Whisper failed: ${whisperError.message}`);
-        console.log(`[${jobId}]    Falling back to Gemini...`);
-        transcription = await transcribeWithGeminiForAnimation();
-      }
-    } else if (openaiKey) {
-      console.log(`[${jobId}]    Using OpenAI Whisper API...`);
-      const audioBuffer = readFileSync(audioPath);
-      const FormData = (await import('formdata-node')).FormData;
-      const { Blob } = await import('buffer');
-
-      const formData = new FormData();
-      formData.append('file', new Blob([audioBuffer], { type: 'audio/mp3' }), 'audio.mp3');
-      formData.append('model', 'whisper-1');
-      formData.append('response_format', 'verbose_json');
-      formData.append('timestamp_granularities[]', 'word');
-
-      const whisperResponse = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${openaiKey}` },
-        body: formData,
-      });
-
-      if (!whisperResponse.ok) {
-        throw new Error(`Whisper API error: ${whisperResponse.status}`);
-      }
-
-      const whisperResult = await whisperResponse.json();
-      transcription = {
-        text: whisperResult.text || '',
-        words: (whisperResult.words || []).map(w => ({
-          text: w.word || '',
-          start: w.start || 0,
-          end: w.end || 0,
-        }))
-      };
-    } else {
-      transcription = await transcribeWithGeminiForAnimation();
-    }
-
+    const transcription = await runWhisperTranscriber(audioPath, jobId);
     try { unlinkSync(audioPath); } catch {}
 
     console.log(`[${jobId}]    Transcript: "${transcription.text.substring(0, 100)}..."`);
     console.log(`[${jobId}]    Words: ${transcription.words?.length || 0}`);
 
-    // Step 2: Use Gemini to identify key phrases for animation
+    // Step 2: Use Claude to identify key phrases for animation
     console.log(`[${jobId}] Step 2: Identifying key phrases...`);
-    const ai = new GoogleGenAI({ apiKey });
 
     const analysisPrompt = `Analyze this video transcript and identify 5-8 KEY PHRASES that would make great kinetic typography animations. These should be:
 - Important or impactful statements
@@ -6782,18 +5859,14 @@ Return JSON array of phrases to animate:
 
 Pick phrases that are spread throughout the video. Each phrase should be 2-6 words.`;
 
-    const analysisResponse = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [{ role: 'user', parts: [{ text: analysisPrompt }] }]
-    });
-
     let keyPhrases = [];
     try {
-      const respText = analysisResponse.text || '';
-      const jsonMatch = respText.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        keyPhrases = JSON.parse(jsonMatch[0]);
-      }
+      const phrasesResult = await callClaude({
+        system: 'You identify key phrases for kinetic typography animations. Return ONLY a valid JSON array, no markdown.',
+        prompt: analysisPrompt,
+        jsonMode: true,
+      });
+      if (Array.isArray(phrasesResult)) keyPhrases = phrasesResult;
     } catch (e) {
       console.error(`[${jobId}] Failed to parse key phrases:`, e.message);
     }
@@ -6981,13 +6054,6 @@ async function handleGenerateContextualAnimation(req, res, sessionId) {
     return;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-    res.end(JSON.stringify({ error: 'GEMINI_API_KEY not configured' }));
-    return;
-  }
-
   try {
     const body = await parseBody(req);
     const { assetId, type = 'intro', description, fps = 30, width = 1920, height = 1080 } = body;
@@ -7042,74 +6108,7 @@ async function handleGenerateContextualAnimation(req, res, sessionId) {
     ], jobId);
     const totalDuration = parseFloat(durationOutput.trim()) || 60;
 
-    let transcription;
-    const hasLocalWhisper = await checkLocalWhisper();
-    const openaiKey = process.env.OPENAI_API_KEY;
-
-    // Helper for Gemini fallback in contextual animation
-    const transcribeWithGeminiContextual = async () => {
-      console.log(`[${jobId}]    Using Gemini for transcription...`);
-      const ai = new GoogleGenAI({ apiKey });
-      const audioBuffer = readFileSync(audioPath);
-      const audioBase64 = audioBuffer.toString('base64');
-
-      const result = await ai.models.generateContent({
-        model: 'gemini-2.0-flash',
-        contents: [{
-          role: 'user',
-          parts: [
-            { inlineData: { mimeType: 'audio/mp3', data: audioBase64 } },
-            { text: `Transcribe this audio. Return ONLY the text content, no timestamps needed. Duration: ${totalDuration.toFixed(1)}s` }
-          ]
-        }],
-      });
-
-      return {
-        text: result.candidates[0].content.parts[0].text || '',
-        words: [],
-      };
-    };
-
-    if (hasLocalWhisper) {
-      try {
-        console.log(`[${jobId}]    Using local Whisper...`);
-        transcription = await runLocalWhisper(audioPath, jobId);
-      } catch (whisperError) {
-        console.log(`[${jobId}]    Local Whisper failed: ${whisperError.message}`);
-        console.log(`[${jobId}]    Falling back to Gemini...`);
-        transcription = await transcribeWithGeminiContextual();
-      }
-    } else if (openaiKey) {
-      console.log(`[${jobId}]    Using OpenAI Whisper API...`);
-      const FormData = (await import('node-fetch')).default.FormData || global.FormData;
-      const formData = new FormData();
-      formData.append('file', createReadStream(audioPath));
-      formData.append('model', 'whisper-1');
-      formData.append('response_format', 'verbose_json');
-      formData.append('timestamp_granularities[]', 'word');
-
-      const whisperResponse = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${openaiKey}` },
-        body: formData,
-      });
-
-      if (!whisperResponse.ok) {
-        throw new Error(`Whisper API error: ${whisperResponse.status}`);
-      }
-
-      const whisperResult = await whisperResponse.json();
-      transcription = {
-        text: whisperResult.text || '',
-        words: (whisperResult.words || []).map(w => ({
-          text: w.word,
-          start: w.start,
-          end: w.end,
-        })),
-      };
-    } else {
-      transcription = await transcribeWithGeminiContextual();
-    }
+    const transcription = await runWhisperTranscriber(audioPath, jobId);
 
     console.log(`[${jobId}] Transcription complete: ${transcription.text.substring(0, 100)}...`);
 
@@ -7118,8 +6117,6 @@ async function handleGenerateContextualAnimation(req, res, sessionId) {
 
     // Step 2: Analyze content and generate contextual scene data
     console.log(`[${jobId}] Step 2: Analyzing content and generating scenes...`);
-
-    const genAI = new GoogleGenAI({ apiKey });
 
     const typePrompts = {
       intro: `Create an engaging INTRO animation that hooks viewers and introduces the video topic.
@@ -7183,21 +6180,15 @@ Based on the video content above, return ONLY valid JSON (no markdown) with this
 IMPORTANT: The animation content should directly relate to the video's actual topic and message.
 Use specific terms, concepts, and themes from the transcript.`;
 
-    const sceneResult = await genAI.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [{ role: 'user', parts: [{ text: scenePrompt }] }],
-    });
-
     let sceneData;
     try {
-      const responseText = sceneResult.candidates[0].content.parts[0].text;
-      const cleanedResponse = responseText
-        .replace(/```json\n?/g, '')
-        .replace(/```\n?/g, '')
-        .trim();
-      sceneData = JSON.parse(cleanedResponse);
+      sceneData = await callClaude({
+        system: 'You are a motion graphics designer. Return ONLY valid JSON, no markdown.',
+        prompt: scenePrompt,
+        jsonMode: true,
+      });
     } catch (parseError) {
-      console.error(`[${jobId}] Failed to parse Gemini response:`, parseError);
+      console.error(`[${jobId}] Failed to parse Claude response:`, parseError);
       throw new Error('Failed to parse AI-generated scene data');
     }
 
@@ -7672,6 +6663,8 @@ const server = http.createServer(async (req, res) => {
       await handleAssetUpload(req, res, sessionId);
     } else if (req.method === 'GET' && action === 'assets') {
       handleAssetList(req, res, sessionId);
+    } else if ((req.method === 'POST' || req.method === 'GET') && action === 'import-mediaassets') {
+      await handleImportMediaassets(req, res, sessionId, url);
     } else if (action.startsWith('assets/')) {
       const assetPath = action.substring(7); // Remove 'assets/'
       const [assetId, subAction] = assetPath.split('/');
@@ -7804,7 +6797,12 @@ const server = http.createServer(async (req, res) => {
     await handleGenerateChapters(req, res);
   } else if (req.method === 'GET' && path === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', ffmpeg: 'native', sessions: sessions.size }));
+    res.end(JSON.stringify({
+      status: 'ok',
+      ffmpeg: 'native',
+      sessions: sessions.size,
+      features: { importMediaassets: true },
+    }));
   } else {
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
@@ -7825,6 +6823,7 @@ server.listen(PORT, () => {
   console.log(`\n   Multi-Asset API:`);
   console.log(`   POST /session/:id/assets - Upload asset (video/image/audio)`);
   console.log(`   GET  /session/:id/assets - List all assets`);
+  console.log(`   POST /session/:id/import-mediaassets - Import from local 'mediaassets/' folder`);
   console.log(`   DELETE /session/:id/assets/:assetId - Delete asset`);
   console.log(`   GET  /session/:id/assets/:assetId/thumbnail - Get thumbnail`);
   console.log(`   GET  /session/:id/assets/:assetId/stream - Stream asset`);

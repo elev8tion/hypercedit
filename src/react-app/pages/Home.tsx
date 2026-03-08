@@ -5,15 +5,13 @@ import AssetLibrary from '@/react-app/components/AssetLibrary';
 import ClipPropertiesPanel from '@/react-app/components/ClipPropertiesPanel';
 import CaptionPropertiesPanel from '@/react-app/components/CaptionPropertiesPanel';
 import AIPromptPanel from '@/react-app/components/AIPromptPanel';
-import PicassoPanel from '@/react-app/components/PicassoPanel';
-import DiCaprioPanel from '@/react-app/components/DiCaprioPanel';
 import GifSearchPanel from '@/react-app/components/GifSearchPanel';
 import ResizablePanel from '@/react-app/components/ResizablePanel';
 import ResizableVerticalPanel from '@/react-app/components/ResizableVerticalPanel';
 import TimelineTabs from '@/react-app/components/TimelineTabs';
 import { useProject, Asset, TimelineClip, CaptionStyle } from '@/react-app/hooks/useProject';
 import { useVideoSession } from '@/react-app/hooks/useVideoSession';
-import { Sparkles, ListOrdered, Copy, Check, X, Download, Play, Palette, Film } from 'lucide-react';
+import { Sparkles, ListOrdered, Copy, Check, X, Download, Play } from 'lucide-react';
 import type { TemplateId } from '@/remotion/templates';
 
 interface ChapterData {
@@ -33,7 +31,7 @@ export default function Home() {
   const [previewAssetId, setPreviewAssetId] = useState<string | null>(null);
   const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16'>('16:9');
   const [autoSnap, setAutoSnap] = useState(true); // Ripple delete mode - shift clips when deleting
-  const [activeAgent, setActiveAgent] = useState<'director' | 'picasso' | 'dicaprio'>('director');
+  const [activeAgent, setActiveAgent] = useState<'director'>('director');
   const [showGifSearch, setShowGifSearch] = useState(false);
 
   const videoPreviewRef = useRef<VideoPreviewHandle>(null);
@@ -49,6 +47,7 @@ export default function Home() {
     loading,
     status,
     checkServer,
+    ensureSession,
     uploadAsset,
     deleteAsset,
     getAssetStreamUrl,
@@ -72,6 +71,7 @@ export default function Home() {
     createTimelineTab,
     switchTimelineTab,
     closeTimelineTab,
+    closeSession,
     updateTabClips,
     updateTabAsset,
     // Settings
@@ -313,8 +313,52 @@ export default function Home() {
     setShowGifSearch(false);
   }, [refreshAssets]);
 
+  // Import all files from local 'mediaassets/' into current session
+  const handleImportMediaassets = useCallback(async () => {
+    try {
+      let sess = await ensureSession();
+      let resp = await fetch(`http://localhost:3333/session/${sess.sessionId}/import-mediaassets`, {
+        method: 'POST',
+      });
+      if (!resp.ok) {
+        // If the session vanished on the server, recreate and retry once
+        if (resp.status === 404) {
+          try { await closeSession(); } catch (e) { console.error('Failed to close session:', e); }
+          sess = await ensureSession();
+          resp = await fetch(`http://localhost:3333/session/${sess.sessionId}/import-mediaassets`, {
+            method: 'POST',
+          });
+        }
+
+        // Try GET fallback (in case POST not available)
+        if (!resp.ok) {
+          resp = await fetch(`http://localhost:3333/session/${sess.sessionId}/import-mediaassets`, {
+            method: 'GET',
+          });
+          if (!resp.ok) {
+            const text = await resp.text();
+            let message = 'Import failed';
+            try {
+              const parsed = JSON.parse(text);
+              message = (parsed as any).error || message;
+            } catch (e) { console.error('Failed to parse error response:', e); }
+            throw new Error(message);
+          }
+        }
+      }
+      const result = await resp.json();
+      console.log('Imported from mediaassets:', result);
+      await refreshAssets(sess.sessionId);
+      // Optional: surface a minimal toast
+      alert(`Imported ${result.importedCount} assets from mediaassets${result.skippedCount ? `, skipped ${result.skippedCount}` : ''}.`);
+    } catch (e) {
+      console.error('Import mediaassets error:', e);
+      alert(`Import failed: ${e instanceof Error ? e.message : 'Unknown error'}\nIf this says "Session endpoint not found", restart the FFmpeg server (npm run ffmpeg-server) to load the new endpoint.`);
+    }
+  }, [ensureSession, refreshAssets]);
+
   // Handle drag start from asset library
-  const handleAssetDragStart = useCallback((_asset: Asset) => {
+  const handleAssetDragStart = useCallback((_: Asset) => {
     // Asset drag is handled by the browser's native drag-drop
   }, []);
 
@@ -1780,16 +1824,18 @@ export default function Home() {
           <div className="flex flex-col h-full">
             {/* Asset Library */}
             <div className={`${selectedClipId ? 'h-1/2' : 'h-full'} overflow-hidden`}>
-              <AssetLibrary
-                assets={assets}
-                onUpload={handleAssetUpload}
-                onDelete={deleteAsset}
-                onDragStart={handleAssetDragStart}
-                onSelect={handleAssetSelect}
-                selectedAssetId={selectedAssetId}
-                uploading={loading}
-                onOpenGifSearch={() => setShowGifSearch(true)}
-              />
+      <AssetLibrary
+        assets={assets}
+        onUpload={handleAssetUpload}
+        onDelete={deleteAsset}
+        onDragStart={handleAssetDragStart}
+        onSelect={handleAssetSelect}
+        selectedAssetId={selectedAssetId}
+        uploading={loading}
+        onOpenGifSearch={() => setShowGifSearch(true)}
+        onRefresh={refreshAssets}
+        onImportMediaassets={handleImportMediaassets}
+      />
             </div>
 
             {/* Clip/Caption Properties Panel (shown when clip is selected) */}
@@ -1902,33 +1948,11 @@ export default function Home() {
                 <Sparkles className="w-3.5 h-3.5" />
                 Director
               </button>
-              <button
-                onClick={() => setActiveAgent('picasso')}
-                className={`flex items-center gap-1.5 px-3 py-2 text-sm font-medium transition-colors ${
-                  activeAgent === 'picasso'
-                    ? 'text-orange-300 border-b-2 border-orange-300 bg-zinc-800/30'
-                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/20'
-                }`}
-              >
-                <Palette className="w-3.5 h-3.5" />
-                Picasso
-              </button>
-              <button
-                onClick={() => setActiveAgent('dicaprio')}
-                className={`flex items-center gap-1.5 px-3 py-2 text-sm font-medium transition-colors ${
-                  activeAgent === 'dicaprio'
-                    ? 'text-zinc-300 border-b-2 border-zinc-300 bg-zinc-800/30'
-                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/20'
-                }`}
-              >
-                <Film className="w-3.5 h-3.5" />
-                DiCaprio
-              </button>
             </div>
 
             {/* AI Chat Panels - both mounted to preserve state, hidden via CSS */}
             <div className="flex-1 overflow-hidden relative">
-              <div className={`absolute inset-0 ${activeAgent === 'director' ? '' : 'hidden'}`}>
+              <div className="absolute inset-0">
                 <AIPromptPanel
                   onApplyEdit={handleApplyEdit}
                   onExtractKeywordsAndAddGifs={handleExtractKeywordsAndAddGifs}
@@ -1959,25 +1983,6 @@ export default function Home() {
                   activeTabId={activeTabId}
                   editTabAssetId={activeTabId !== 'main' ? timelineTabs.find(t => t.id === activeTabId)?.assetId : undefined}
                   editTabClips={activeTabId !== 'main' ? timelineTabs.find(t => t.id === activeTabId)?.clips : undefined}
-                />
-              </div>
-              <div className={`absolute inset-0 ${activeAgent === 'picasso' ? '' : 'hidden'}`}>
-                <PicassoPanel
-                  sessionId={session?.sessionId ?? null}
-                  onImageGenerated={(assetId) => {
-                    console.log('Image generated:', assetId);
-                  }}
-                  onRefreshAssets={refreshAssets}
-                />
-              </div>
-              <div className={`absolute inset-0 ${activeAgent === 'dicaprio' ? '' : 'hidden'}`}>
-                <DiCaprioPanel
-                  sessionId={session?.sessionId ?? null}
-                  assets={assets}
-                  onVideoGenerated={(assetId) => {
-                    console.log('Video generated:', assetId);
-                  }}
-                  onRefreshAssets={refreshAssets}
                 />
               </div>
             </div>

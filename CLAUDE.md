@@ -108,17 +108,17 @@ When working on templates, use the `/remotion-best-practices` skill for domain-s
 ## Environment Variables
 
 Required in `.dev.vars` for local development:
-- `GEMINI_API_KEY` - Google AI for editing commands (worker uses `gemini-2.5-flash`)
-- `FAL_API_KEY` - fal.ai for Picasso/DiCaprio (note: server aliases this to `FAL_KEY` for the fal.ai SDK)
+- `ANTHROPIC_API_KEY` - Anthropic API (used by Cloudflare Worker; also picked up by ai-utils)
 - `GIPHY_API_KEY` - GIF search
-- `OPENAI_API_KEY` - Additional AI features
+
+The FFmpeg server uses `@local/ai-utils` (`~/ai-utils`) for AI calls. Provider auto-detected from env vars: `CLAUDE_SESSION_KEY` > `ANTHROPIC_API_KEY` > `OPENAI_API_KEY` > `GEMINI_API_KEY` > `DEEPSEEK_API_KEY`. Set `AI_PROVIDER` to force one.
 
 ## AI Agents
 
-The right panel has three AI agents accessible via tabs. All three panels are always mounted but toggled with `hidden` CSS class to preserve chat state.
-- **Director** (AIPromptPanel): Video editing commands, captions, motion graphics, animations
-- **Picasso** (PicassoPanel): Image generation using fal.ai nano-banana-pro model
-- **DiCaprio** (DiCaprioPanel): Video generation with Animate Image (Kling v1.5), Restyle Video (LTX-2 19B), Remove Background (Bria)
+The right panel has one AI agent tab:
+- **Director** (AIPromptPanel): Video editing commands, captions, motion graphics, animations (powered by Claude `claude-sonnet-4-6`)
+
+Picasso and DiCaprio panels have been removed pending user-provided image/video generation service.
 
 ## UI Layout Conventions
 
@@ -131,15 +131,14 @@ The right panel has three AI agents accessible via tabs. All three panels are al
 - **Properties panel**: Left panel bottom half shows `CaptionPropertiesPanel` when selected clip is on T1, otherwise `ClipPropertiesPanel`.
 - **Resizable panels**: Left (assets + properties), right (AI agents), and timeline height are all user-resizable via `ResizablePanel`/`ResizableVerticalPanel`.
 
-## Local Whisper Transcription
+## Transcription
 
-Captions use local OpenAI Whisper (`scripts/whisper-transcribe.py`). Setup:
+Transcription uses **OpenAI Whisper** locally via `scripts/whisper-transcribe.py`. Setup:
 ```bash
-pip3 install openai-whisper torch
+npm run setup-whisper   # Creates .venv and installs openai-whisper
 ```
-- **MPS (Apple GPU) is NOT supported** — Whisper's sparse tensors crash on MPS. The script runs on CPU only. Do not add `device="mps"`.
-- Falls back to Gemini API if local Whisper is unavailable (but Gemini struggles with long audio files).
-- The `base` model is used by default (good speed/accuracy balance).
+
+The `runWhisperTranscriber()` helper in `local-ffmpeg-server.js` spawns the Python script directly (no HTTP server needed). It prefers `.venv/bin/python3` if the venv exists, otherwise falls back to system `python3`. The script outputs word-level timestamps via `word_timestamps=True`.
 
 ## Dead Air Removal
 

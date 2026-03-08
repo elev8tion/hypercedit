@@ -185,6 +185,28 @@ export function useProject() {
     });
   }, []);
 
+  // Ensure a server session exists and is stored in state
+  const ensureSession = useCallback(async (): Promise<SessionInfo> => {
+    if (session) return session;
+
+    const createResponse = await fetch(`${LOCAL_FFMPEG_URL}/session/create`, {
+      method: 'POST',
+    });
+
+    if (!createResponse.ok) {
+      const error = await createResponse.json().catch(() => ({}));
+      throw new Error((error as any).error || 'Failed to create session');
+    }
+
+    const createResult = await createResponse.json();
+    const newSession: SessionInfo = {
+      sessionId: createResult.sessionId,
+      createdAt: Date.now(),
+    };
+    setSession(newSession);
+    return newSession;
+  }, [session, setSession]);
+
   // Check if local server is available
   const checkServer = useCallback(async (): Promise<boolean> => {
     if (serverAvailable !== null) return serverAvailable;
@@ -223,6 +245,8 @@ export function useProject() {
           setAssets([]);
           setClips([]);
           setCaptionData({});
+        } else {
+          // Session is valid - assets will be loaded by loadProject()
         }
       } catch (error) {
         // Server might be down - don't clear session yet
@@ -329,10 +353,11 @@ export function useProject() {
   }, [session]);
 
   // Refresh assets from server (useful after server-side asset generation)
-  const refreshAssets = useCallback(async (): Promise<Asset[]> => {
-    if (!session) return [];
+  const refreshAssets = useCallback(async (overrideSessionId?: string): Promise<Asset[]> => {
+    const activeSessionId = overrideSessionId || session?.sessionId;
+    if (!activeSessionId) return [];
 
-    const response = await fetch(`${LOCAL_FFMPEG_URL}/session/${session.sessionId}/assets`);
+    const response = await fetch(`${LOCAL_FFMPEG_URL}/session/${activeSessionId}/assets`);
     if (!response.ok) {
       throw new Error('Failed to fetch assets');
     }
@@ -360,7 +385,7 @@ export function useProject() {
         ? `${LOCAL_FFMPEG_URL}${a.thumbnailUrl}`
         : null,
       // Add cache-busting timestamp to force reload after file changes (e.g., dead air removal)
-      streamUrl: `${LOCAL_FFMPEG_URL}/session/${session.sessionId}/assets/${a.id}/stream?v=${Date.now()}`,
+      streamUrl: `${LOCAL_FFMPEG_URL}/session/${activeSessionId}/assets/${a.id}/stream?v=${Date.now()}`,
       // Preserve aiGenerated flag for Remotion-generated animations (critical for edit workflow detection)
       aiGenerated: a.aiGenerated || false,
     }));
@@ -911,7 +936,9 @@ export function useProject() {
         await fetch(`${LOCAL_FFMPEG_URL}/session/${session.sessionId}`, {
           method: 'DELETE',
         });
-      } catch {}
+      } catch (e) {
+        console.error('Failed to delete session:', e);
+      }
     }
     setSession(null);
     setAssets([]);
@@ -939,6 +966,7 @@ export function useProject() {
 
     // Session
     checkServer,
+    ensureSession,
     createSession,
     closeSession,
 
